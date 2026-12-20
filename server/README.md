@@ -1,6 +1,6 @@
 # Plain servers (no GitLab Runner)
 
-A fresh Hetzner server with SSH keys only, an admin user `ops` with sudo, a firewall with only SSH open, fail2ban, daily security updates (no automatic reboot), Docker Engine and Compose, swap if there is none, sysctl tuning and kernel hardening, core dumps off, time sync, a journald limit, a weekly cleanup (not on Ubuntu and Debian) and admin tools. Root keeps key login on port 22, so nothing here can lock you out. Every step is checked before it changes anything, so reruns are safe; a failed step is logged to `/var/log/server-init-failed.log` and the next step still runs. For a GitLab Runner host see [../runner/README.md](../runner/README.md).
+A fresh Hetzner server with SSH keys only, an admin user `ops` with sudo, a firewall with only SSH open, fail2ban, daily security updates (on Fedora and EL, once the bootstrap has installed the maintenance tools, with an automatic reboot when one is needed; Ubuntu, Debian and openSUSE keep no automatic reboot), Docker Engine and Compose, swap if there is none, sysctl tuning and kernel hardening, core dumps off, time sync, a journald limit, a weekly cleanup (not on Ubuntu and Debian) and admin tools. Root keeps key login on port 22, so nothing here can lock you out. Every step is checked before it changes anything, so reruns are safe; a failed step is logged to `/var/log/server-init-failed.log` and the next step still runs. For a GitLab Runner host see [../runner/README.md](../runner/README.md).
 
 | Script | OS |
 |---|---|
@@ -56,9 +56,9 @@ On Fedora and EL the bootstrap also installs the maintenance tools; `srv` is the
 |---|---|
 | `srv status` | short health summary, fresh (`health --brief`) |
 | `srv health [-q]` | full health report |
-| `srv update [--check\|--security\|--reboot]` | update packages, clean up, report if a reboot is needed; `--check` lists updates (exit 100 when there are some); never reboots unless `--reboot` |
+| `srv update [--check\|--security\|--reboot]` | update packages, clean up, report if a reboot is needed; `--check` lists updates (exit 100 when there are some); a manual run never reboots unless `--reboot` (the daily timer reboots by itself, see `AUTO_REBOOT`) |
 | `srv clean [--dry-run]` | `server-cleanup` |
-| `srv logs` | last runs of update, cleanup and disk guard |
+| `srv logs` | last runs of update, boot report, cleanup and disk guard |
 | `srv timers` | state and next run of the timers |
 | `srv notify-test` | send a test notification |
 
@@ -70,14 +70,15 @@ When the admin logs in, a cached summary of about 7 lines is printed: load, disk
 | Timer | When | Does |
 |---|---|---|
 | `server-cleanup.timer` | weekly | `server-cleanup` |
-| `server-update.timer` | daily 04:30 (+ up to 30 min) | `server-update --security`, then cleanup. Replaces `dnf-automatic` (two updaters would fight over the dnf lock); `UPDATE_SCHEDULE=off` gives it back |
+| `server-update.timer` | daily 04:30 (+ up to 30 min) | `server-update --security --scheduled`: updates, cleanup, then a reboot if one is needed (`AUTO_REBOOT=0` turns that off). Replaces `dnf-automatic` (two updaters would fight over the dnf lock); `UPDATE_SCHEDULE=off` gives it back |
+| `server-update-boot.timer` | 3 min after boot | `server-update --boot-report`: sends the "back online" message, only after a reboot that `server-update` started |
 | `server-disk-guard.timer` | every 30 min | runs `server-cleanup` when `/` is at least `DISK_CLEAN_THRESHOLD` % full, at most once per `DISK_CLEAN_COOLDOWN_H` hours; notifies if still above |
 | `server-health-brief.timer` | every 15 min | writes the login summary; a full report at most every 6 hours |
 
 | Setting (`/etc/server-init.conf`) | Default | Meaning |
 |---|---|---|
 | `UPDATE_SCHEDULE` | `*-*-* 04:30` | `OnCalendar` of the daily update; `off` keeps `dnf-automatic` |
-| `AUTO_REBOOT` | `0` | `1`: the daily update reboots when needed |
+| `AUTO_REBOOT` | `1` | `0`: the daily update never reboots by itself; read at each run, no reinstall needed |
 | `LOGIN_SUMMARY` | `1` | `0`: no summary at login |
 | `DISK_CLEAN_THRESHOLD` / `DISK_CLEAN_COOLDOWN_H` | `85` / `6` | disk guard limit in percent / hours between runs |
 
@@ -119,7 +120,7 @@ Drop `--dry-run` to clean for real.
 
 ## Update
 
-Updates of the OS run daily by themselves and never reboot unless `AUTO_REBOOT=1`; kernel updates apply after your next reboot. To bring the scripts of this repo to the server, rerun the bootstrap. Laptop, repo root:
+Updates of the OS run daily by themselves and reboot the server when one is needed, unless `AUTO_REBOOT=0` (Fedora and EL; Ubuntu, Debian and openSUSE keep the distro's timers and no automatic reboot). The reboot happens inside the update window (04:30 plus up to 30 min), and the update message is sent just before it. To bring the scripts of this repo to the server, rerun the bootstrap. Laptop, repo root:
 
 ```bash
 server/bootstrap.sh SERVER_IP
@@ -127,12 +128,16 @@ server/bootstrap.sh SERVER_IP
 
 It replaces the server copy, reruns the init (checked steps are skipped) and refreshes the tools. Settings in `/etc/server-init.conf` stay.
 
+### After a reboot
+
+Nothing to do by hand. Docker is enabled and the compose stacks of this repo use `restart: unless-stopped`, so containers come back by themselves. About 3 minutes after boot `server-update-boot.timer` sends a "back online" message with the kernel, the failed units and the number of stopped containers. If the server did not boot the newest kernel, that message says so and automatic reboots for that kernel pause until you run `srv update --reboot` (this prevents a daily reboot loop; check `grubby --default-kernel` first). To turn the automatic reboot off, set `AUTO_REBOOT=0` in `/etc/server-init.conf`; it is read at each run, so no reinstall is needed. The reboot-loop guard depends on `server-update-boot.timer`: if you disable that timer, also set `AUTO_REBOOT=0` (the Roll back command below disables both).
+
 ## Roll back
 
 Settings live in `/etc/server-init.conf`; set a key and rerun the bootstrap to change or switch off a part (`INSTALL_DOCKER=0`, `INSTALL_CLEANUP=0`, `LOGIN_SUMMARY=0`, `UPDATE_SCHEDULE=off`). To stop the maintenance timers, server, as `ops`, any directory:
 
 ```bash
-sudo systemctl disable --now server-update.timer server-cleanup.timer server-disk-guard.timer server-health-brief.timer
+sudo systemctl disable --now server-update.timer server-update-boot.timer server-cleanup.timer server-disk-guard.timer server-health-brief.timer
 ```
 
 ## Close root SSH (optional)
