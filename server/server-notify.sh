@@ -2,8 +2,8 @@
 # server-notify EVENT MESSAGE...: optional notification hook used by server-update, server-cleanup, server-disk-guard
 # and health. Sends to the first channel configured in /etc/server-init.d/notify.env (Telegram, Slack, mail);
 # does nothing when none is configured. Never fails the caller. Secrets are never printed or logged: curl reads
-# its URL and data from stdin (-K -), so they are not in argv either. Events update and cleanup also refresh the
-# health summary cache. Installed as /usr/local/sbin/server-notify by server/install-tools.sh.
+# its URL and data from stdin (-K -), so they are not in argv either. Events update, cleanup and boot (the report after
+# a reboot started by server-update) also refresh the health summary cache. Installed as /usr/local/sbin/server-notify by server/install-tools.sh.
 set -uo pipefail
 ENV_FILE=${SERVER_NOTIFY_ENV:-/etc/server-init.d/notify.env}
 event=${1:-}; shift || true
@@ -12,7 +12,7 @@ msg=${msg:0:1000}
 verbose=0; [[ $event == test ]] && verbose=1
 
 log() { logger -t server-notify -- "$*" 2>/dev/null || true; (( verbose )) && echo "server-notify: $*"; return 0; }
-case $event in update|cleanup) systemctl start --no-block server-health-brief.service >/dev/null 2>&1 || true ;; esac
+case $event in update|cleanup|boot) systemctl start --no-block server-health-brief.service >/dev/null 2>&1 || true ;; esac
 if [[ ! -f $ENV_FILE ]]; then log "no $ENV_FILE, notification skipped"; exit 0; fi
 if [[ $(stat -c '%a %u' "$ENV_FILE") != "600 0" ]]; then log "$ENV_FILE must be owned by root with mode 0600, notification skipped"; exit 0; fi
 TELEGRAM_BOT_TOKEN="" TELEGRAM_CHAT_ID="" SLACK_WEBHOOK_URL="" MAIL_TO=""

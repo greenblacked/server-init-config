@@ -202,6 +202,39 @@ reset_calls; bash "$UPD" --security --scheduled >/dev/null 2>&1
 check "AUTO_REBOOT=1 + --scheduled + need: reboots" 'calls systemctl | grep -q "^reboot"'
 printf 'AUTO_REBOOT=0\n' > "$T/conf"; reset_calls; bash "$UPD" --security --scheduled >/dev/null 2>&1
 check "AUTO_REBOOT=0 + --scheduled: no reboot" '! calls systemctl | grep -q "^reboot"'
+printf '' > "$T/conf"; rm -f "$T/ustate/reboot-pending" "$T/ustate/reboot-blocked"; reset_calls
+bash "$UPD" --security --scheduled >/dev/null 2>&1
+check "empty conf + --scheduled + need: reboots (default AUTO_REBOOT=1)" 'calls systemctl | grep -q "^reboot"'
+check "reboot marker written with auto=1" 'grep -qE "^time=[0-9]+ from=$(uname -r) to=$(uname -r) auto=1$" "$T/ustate/reboot-pending"'
+check "reboot is announced before it happens" 'calls server-notify | grep -q "^update update done, rebooting now (updated core libraries"'
+rm -f "$T/ustate/reboot-pending"; reset_calls; bash "$UPD" --security >/dev/null 2>&1
+check "manual run without --reboot never reboots, writes no marker" '! calls systemctl | grep -q "^reboot" && [[ ! -e $T/ustate/reboot-pending ]]'
+reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1
+check "manual --reboot writes the marker with auto=0" 'calls systemctl | grep -q "^reboot" && grep -q " auto=0$" "$T/ustate/reboot-pending"'
+# boot report
+stub docker 'if [[ "$1" == info ]]; then exit 0; fi; printf "c1\nc2\n"'
+rm -f "$T/ustate/reboot-pending" "$T/ustate/reboot-blocked"; reset_calls
+bash "$UPD" --boot-report >/dev/null 2>&1; rc=$?
+check "--boot-report without marker: exit 0, no notification" '[[ $rc -eq 0 && -z "$(calls server-notify)" ]]'
+printf 'time=1 from=1.0-1.el10.x86_64 to=%s auto=1\n' "$(uname -r)" > "$T/ustate/reboot-pending"
+printf 'time=5 updates=3 reboot=1 running=x newest=y updated=1234 uresult=ok\n' > "$T/ustate/state"; reset_calls
+bash "$UPD" --boot-report >/dev/null 2>&1; rc=$?
+check "--boot-report after a good boot: notifies 'back online' with event boot" '[[ $rc -eq 0 ]] && calls server-notify | grep -q "^boot back online after reboot: kernel $(uname -r), failed units: 0, containers not running: 2"'
+check "--boot-report removes the marker, no reboot-blocked, no reboot" '[[ ! -e $T/ustate/reboot-pending && ! -e $T/ustate/reboot-blocked ]] && ! calls systemctl | grep -q "^reboot"'
+check "--boot-report keeps updates= and updated= in the state file" 'grep -q "updates=3 " "$T/ustate/state" && grep -q "updated=1234 uresult=ok" "$T/ustate/state"'
+printf 'time=1 from=1.0-1.el10.x86_64 to=99.0-1.el10.x86_64 auto=1\n' > "$T/ustate/reboot-pending"; reset_calls
+bash "$UPD" --boot-report >/dev/null 2>&1; rc=$?
+check "--boot-report on the wrong kernel: reboot-blocked written, warning says 'still on kernel'" '[[ $rc -eq 0 && "$(cat "$T/ustate/reboot-blocked")" == 99.0-1.el10.x86_64 ]] && calls server-notify | grep -q "^boot back online but still on kernel"'
+bash "$UPD" --boot-report --security >/dev/null 2>&1; rc=$?
+check "--boot-report cannot be combined (exit 2)" '[[ $rc -eq 2 ]]'
+rm -f "$T/bin/docker"
+# reboot-loop guard
+touch "$T/needreboot" "$T/newkernel"; printf '99.0-1.el10.x86_64\n' > "$T/ustate/reboot-blocked"; rm -f "$T/ustate/reboot-pending"; reset_calls
+bash "$UPD" --security --scheduled >/dev/null 2>&1
+check "blocked kernel + --scheduled: no reboot, 'skipped' notified" '! calls systemctl | grep -q "^reboot" && calls server-notify | grep -q "automatic reboot skipped"'
+reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1
+check "blocked kernel + manual --reboot: reboots and removes reboot-blocked" 'calls systemctl | grep -q "^reboot" && [[ ! -e $T/ustate/reboot-blocked ]]'
+rm -f "$T/newkernel" "$T/ustate/reboot-pending"
 bash "$UPD" --check --reboot >/dev/null 2>&1; rc=$?
 check "--check with --reboot rejected (exit 2)" '[[ $rc -eq 2 ]]'
 touch "$T/nocache"; reset_calls; out=$(bash "$UPD" --check 2>&1)
@@ -828,6 +861,7 @@ check "install-tools exits 0" '[[ $rc -eq 0 ]]' ; [[ $rc -eq 0 ]] || echo "$out"
 check "files installed" 'for f in /usr/local/sbin/server-update /usr/local/sbin/server-notify /usr/local/sbin/server-disk-guard /usr/local/bin/srv /usr/local/bin/health /etc/profile.d/91-server-login.sh /etc/systemd/system/server-update.timer /etc/systemd/system/server-disk-guard.timer /etc/systemd/system/server-health-brief.timer; do [[ -f $f ]] || { echo "missing $f"; exit 1; }; done'
 check "update timer: 04:30, 30m jitter, persistent" 'grep -q "^OnCalendar=\*-\*-\* 04:30$" /etc/systemd/system/server-update.timer && grep -q "RandomizedDelaySec=30m" /etc/systemd/system/server-update.timer && grep -q "Persistent=true" /etc/systemd/system/server-update.timer'
 check "server-update.timer and the other timers enabled" 'calls systemctl | grep -q "enable --now server-update.timer" && calls systemctl | grep -q "enable --now server-disk-guard.timer server-health-brief.timer"'
+check "boot report units installed, timer enabled" 'grep -q "^ExecStart=/usr/local/sbin/server-update --boot-report$" /etc/systemd/system/server-update-boot.service && grep -q "^OnBootSec=3min$" /etc/systemd/system/server-update-boot.timer && calls systemctl | grep -q "enable --now .*server-update-boot.timer"'
 check "dnf-automatic timers disabled while server-update.timer is on" 'calls systemctl | grep -q "disable --now dnf-automatic.timer" && calls systemctl | grep -q "disable --now dnf5-automatic.timer" && ! calls systemctl | grep -q "enable --now dnf"'
 check "notify.env: 0600, only comments" '[[ "$(stat -c %a /etc/server-init.d/notify.env)" == 600 ]] && ! grep -qvE "^(#|$)" /etc/server-init.d/notify.env'
 check "conf got the commented settings block once" '[[ $(grep -c "^# Maintenance tools" /etc/server-init.conf) -eq 1 ]] && ! grep -qE "^(UPDATE_SCHEDULE|AUTO_REBOOT)" /etc/server-init.conf'
@@ -835,6 +869,12 @@ md1=$(cat /etc/server-init.conf /etc/systemd/system/server-*.{service,timer} /us
 bash "$IT" >/dev/null 2>&1
 md2=$(cat /etc/server-init.conf /etc/systemd/system/server-*.{service,timer} /usr/local/sbin/server-* | md5sum)
 check "rerun is idempotent (files unchanged)" '[[ "$md1" == "$md2" ]]'
+printf 'ADMIN_USER=ops\n# Maintenance tools\n#AUTO_REBOOT=0                   # 1: the daily update reboots by itself when a reboot is needed\n' > /etc/server-init.conf
+bash "$IT" >/dev/null 2>&1
+check "old commented AUTO_REBOOT=0 line rewritten to the new default" 'grep -q "^#AUTO_REBOOT=1  .*default 1: reboots when needed" /etc/server-init.conf && ! grep -q "^#AUTO_REBOOT=0" /etc/server-init.conf'
+printf 'ADMIN_USER=ops\nAUTO_REBOOT=0\n' > /etc/server-init.conf
+bash "$IT" >/dev/null 2>&1
+check "uncommented AUTO_REBOOT=0 stays" 'grep -qx "AUTO_REBOOT=0" /etc/server-init.conf'
 printf 'ADMIN_USER=ops\nUPDATE_SCHEDULE="Sat *-*-* 03:00"\nLOGIN_SUMMARY=0\n' > /etc/server-init.conf; reset_calls
 bash "$IT" >/dev/null 2>&1
 check "UPDATE_SCHEDULE from conf used; LOGIN_SUMMARY=0 removes the snippet" 'grep -q "^OnCalendar=Sat \*-\*-\* 03:00$" /etc/systemd/system/server-update.timer && [[ ! -e /etc/profile.d/91-server-login.sh ]]'
