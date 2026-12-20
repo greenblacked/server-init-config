@@ -71,6 +71,32 @@ echo "$out" > /tmp/health-runner.txt
 grep -Eq "$BAD_RE|command not found" <<<"$out" && fail "health -q --profile runner shell error: $(grep -Em2 "$BAD_RE|command not found" <<<"$out" | tr '\n' '|')" || pass "health -q --profile runner: no bash errors"
 out=$(DRY_RUN=1 /usr/local/bin/runner-weekly-cleanup.sh 2>&1) && pass "runner-weekly-cleanup.sh dry run" || fail "runner-weekly-cleanup.sh dry run: $(tail -3 <<<"$out")"
 
+echo "== h2ci maintenance: upgrade path of an existing host (update.sh syncs the daily update and the night reboot window)"
+# update.sh touches h2ci only on a host that has it: the daily unit switches that on. Nothing of the repo is installed before that.
+install -m 0644 runner/systemd/h2ci-daily-maintenance.service /etc/systemd/system/h2ci-daily-maintenance.service
+h2ci_update() {
+  bash -c 'source runner/install/update.sh; BACKUP_DIR=/tmp/h2ci-backup; WORK=$(mktemp -d); CHANGED=(); SKIPPED=(); update_host_tools; printf "changed: %s\n" "${CHANGED[*]}"'
+}
+run h2ci-update h2ci_update
+check "update.sh reports the h2ci files as changed" grep -q '^changed:.*scripts/h2ci-maintenance.*systemd/h2ci-reboot-window.timer' /tmp/runner-h2ci-update.log
+check "h2ci-maintenance installed: 755 root" bash -c '[[ "$(stat -c %a:%U /usr/local/libexec/h2ci-maintenance)" == 755:root ]]'
+check "cron and polkit files installed: 644" bash -c '[[ "$(stat -c %a /etc/cron.d/h2ci-telegram-daily)" == 644 && "$(stat -c %a /etc/polkit-1/rules.d/49-h2ci-maintenance.rules)" == 644 ]]'
+for t in h2ci-reboot-window h2ci-reboot-report; do
+  check "${t}.timer enabled" systemctl is-enabled --quiet "${t}.timer"
+  check "${t}.timer active" systemctl is-active --quiet "${t}.timer"
+done
+for u in h2ci-reboot-window.service h2ci-reboot-window.timer h2ci-reboot-report.service h2ci-reboot-report.timer h2ci-telegram-notify@reboot.service h2ci-telegram-notify@boot.service; do
+  check "${u} passes systemd-analyze verify" bash -c '! systemd-analyze verify "$1" 2>&1 | grep -iE "error|unknown (section|lvalue)|bad|invalid"' _ "$u"
+done
+check "the 03:30 Europe/Kyiv calendar expression is valid" systemd-analyze calendar '*-*-* 03:30:00 Europe/Kyiv'
+check "reboot-plan prints the status line and exits 0" bash -c '/usr/local/libexec/h2ci-maintenance reboot-plan | grep -q "^auto_reboot=on reboot="'
+# The boot timer fires after 5 minutes; start its service now to see the state file written (there is no pending reboot, so no message).
+run h2ci-boot-report systemctl start h2ci-reboot-report.service
+check "state.json is 644 and records this boot" bash -c '[[ "$(stat -c %a /var/lib/h2ci-reboot/state.json)" == 644 ]] && grep -q last_seen_boot /var/lib/h2ci-reboot/state.json'
+run h2ci-update-2 h2ci_update
+check "a second update.sh run changes nothing" grep -qx 'changed: ' /tmp/runner-h2ci-update-2.log
+check "health does not warn about the night reboot timers" bash -c '! /usr/local/bin/health -q --no-color --profile runner 2>&1 | grep -qF "not active (automatic night reboot)"'
+
 echo "== firewall and fail2ban"
 if [[ "$KIND" == debian ]]; then
   ufw status | grep -q '^Status: active' && pass "ufw active" || fail "ufw not active"

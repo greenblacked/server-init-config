@@ -291,7 +291,7 @@ The pods of the GitHub Actions runner (`--github-runner`) get one exception: the
 
 ### Telegram alerts on h2ci
 
-`h2ci-telegram-notify@.service` (installed by `host-tools.sh` and `update.sh`, not by the cloud-init files) sends the daily report and short alerts (disk guard, freshness, Docker/GitLab Runner update failures). It reads the bot token and the chat ID from `/etc/h2ci-monitor/telegram.credentials`: two lines, the token and then the chat ID. The file must be a regular file owned by root with mode `0600`; the script refuses any other owner or mode (exit 78, a one-line message in the journal) and `health` warns about it. Create it on the server, as `ops`, any directory, without putting the token in the shell history or in a command line.
+`h2ci-telegram-notify@.service` (installed by `host-tools.sh` and `update.sh`, not by the cloud-init files) sends the daily report, the night reboot messages and short alerts (disk guard, freshness, Docker/GitLab Runner update failures, a failed reboot window). It reads the bot token and the chat ID from `/etc/h2ci-monitor/telegram.credentials`: two lines, the token and then the chat ID. The file must be a regular file owned by root with mode `0600`; the script refuses any other owner or mode (exit 78, a one-line message in the journal) and `health` warns about it. Create it on the server, as `ops`, any directory, without putting the token in the shell history or in a command line.
 
 ```bash
 sudo install -d -m 0700 -o root -g root /etc/h2ci-monitor
@@ -302,7 +302,77 @@ unset token chat
 sudo systemctl start h2ci-telegram-notify@test.service && journalctl -u h2ci-telegram-notify@test.service -n 3 --no-pager
 ```
 
-Without the file the alerts are not sent: each one logs a warning (`... not sent: /etc/h2ci-monitor/telegram.credentials does not exist`) and the daily report fails, so the missing setup shows up. Repeating alerts (`disk-threshold`, `runner-disk-guard`, `server-freshness`, `runner-engine-update`) are sent at most once per 6 hours each (stamp files in `/run/h2ci-telegram-notify`, which a reboot clears). A send is retried once after a network error, HTTP 429 (waiting for `Retry-After`, at most 10 seconds) or HTTP 5xx. The unit runs with a reduced privilege set (no capabilities, only IP and local sockets, system-call filter, no writable system paths) and the daily report has a 90-second limit, other alerts 60 seconds.
+Without the file the alerts are not sent: each one logs a warning (`... not sent: /etc/h2ci-monitor/telegram.credentials does not exist`) and the daily report fails, so the missing setup shows up. Repeating alerts (`disk-threshold`, `runner-disk-guard`, `server-freshness`, `runner-engine-update`, `reboot-window`) are sent at most once per 6 hours each (stamp files in `/run/h2ci-telegram-notify`, which a reboot clears). A send is retried once after a network error, HTTP 429 (waiting for `Retry-After`, at most 10 seconds) or HTTP 5xx. The unit runs with a reduced privilege set (no capabilities, only IP and local sockets, system-call filter, no writable system paths) and the daily report has a 90-second limit, other alerts 60 seconds.
+
+### Automatic reboot on h2ci
+
+The 11:00 Europe/Kyiv run (`h2ci-daily-maintenance.service`) updates the OS and reports; it never reboots. When the update says a reboot is required, the host reboots by itself in the night window instead: `h2ci-reboot-window.timer` runs `h2ci-maintenance reboot` at 03:30 Europe/Kyiv. The daily report says when ("automatic reboot scheduled Mon 03:30 Europe/Kyiv, after draining CI") or why not. Docker and GitLab Runner packages stay on the Sunday updater, which does not reboot either.
+
+What the night run does, in this order:
+
+1. It asks `dnf needs-restarting -r` again. No reboot unless the answer is "required", the last OS update ended "applied" or "unchanged" (read from `/var/lib/h2ci-server-update/state`; otherwise a Telegram message says so), automatic reboot is on, a kernel pause is not active, `/var/lib/runner-engine-update/held` does not exist and neither maintenance lock (`runner-engine-update`, `server-update`) is taken. Otherwise it does nothing (silently for a pause; with a Telegram message for the held marker and for a taken lock). One attempt per night.
+2. It drains CI: it makes sure `gitlab-runner` stops on SIGQUIT (the same `graceful-stop.conf` drop-in as the Sunday updater), stops it (no new job, running jobs finish) and, if the GitHub runner is installed, tells `github-runner-ctl` to start no pod and to remove idle ones (`docs/github-runner.md`, "Night reboot drain").
+3. It waits up to 30 minutes for the job containers of both runners to end. Running jobs are never killed. If any is left, or Docker does not answer, it restores the runners, sends "Automatic reboot skipped" and tries again the next night. GitLab Runner then takes new jobs again once its running jobs have finished (a process that got SIGQUIT cannot be turned back).
+4. When no job is left it stops `github-runner-ctl`, records what it expects, sends "rebooting now" and requests the reboot. The runners start with the system.
+5. About 5 minutes after boot `h2ci-reboot-report.timer` sends "Back online after the automatic reboot": kernel, failed units, GitLab Runner, Docker, GitHub runner, job isolation and containers with a restart policy that are not running. After a reboot that this automation did not start (by hand, crash, power) it sends nothing.
+
+Reboot-loop guard: if the newest installed kernel did not boot after an automatic reboot, the message says so and automatic reboots stay paused for that kernel (the daily report shows "paused") until a reboot by hand or a newer kernel. If the host is still up 10 minutes after the reboot request, the run starts the runners again and sends "the host did not reboot" (plus the "Automatic reboot window failed" alert); the next night tries again. A running `runner-weekly-cleanup.service` (Monday 03:30) counts as work in progress: the drain waits for it like for a job.
+
+The setting is `/etc/h2ci-reboot.conf` (optional; root-owned, not writable by others, exactly one line `AUTO_REBOOT=0` or `AUTO_REBOOT=1`; comments allowed). Without the file the default is on. An invalid file never reboots and is shown in the daily report. The window is moved with `sudo systemctl edit h2ci-reboot-window.timer` (add an empty `OnCalendar=` line, then a new one). 03:30 falls in the DST hour: on the last Sunday of March that time does not exist and on the last Sunday of October it occurs twice; the once-per-night guard covers the second case. Move the window to 02:30 if you want to avoid both.
+
+Upgrade an existing h2ci host (these files were not installed by any installer before; `update.sh` now syncs the whole h2ci maintenance set on a host that has `h2ci-daily-maintenance.service` or `/usr/local/libexec/h2ci-maintenance`, existing files included, each changed file backed up first). Laptop, repo root, after the change is merged:
+
+```bash
+git switch main && git pull --ff-only
+git -c tar.umask=0022 archive --format=tar HEAD | ssh -o BatchMode=yes ops@SERVER_IP 'sudo -n sh -c "set -e; rm -rf /root/server-init-config.new /root/server-init-config.old; install -d -m 0700 /root/server-init-config.new; tar -x -C /root/server-init-config.new; if [ -e /root/server-init-config ]; then mv /root/server-init-config /root/server-init-config.old; fi; mv /root/server-init-config.new /root/server-init-config; rm -rf /root/server-init-config.old"'
+```
+
+This is the copy step alone, the same block as in `runner/docs/grafana-13-upgrade.md`, section 3.10. Do not use `runner/bootstrap.sh` for it: it also runs `runner/setup.sh` and installs every component that is missing on the host (firewall, registry cache, monitoring, logging, runner registration). Add `-p PORT` to `ssh` if SSH is not on 22.
+
+Then server, as `ops`, any directory. Pre-checks:
+
+```bash
+systemctl cat h2ci-daily-maintenance.service >/dev/null && ls -l /usr/local/libexec/h2ci-maintenance /usr/local/sbin/server-update /etc/cron.d/h2ci-telegram-daily
+sudo test -f /etc/h2ci-monitor/telegram.credentials && echo telegram-ok
+systemd-analyze calendar '*-*-* 03:30:00 Europe/Kyiv'
+systemctl show -p KillSignal -p TimeoutStopUSec gitlab-runner
+```
+
+The last command is informational: the night run installs the SIGQUIT drop-in itself when it is missing. Preview, then apply. The preview list must contain `scripts/h2ci-maintenance` and the `h2ci-reboot-*` units. Copies of these files that were edited by hand on the host are replaced by the repo versions (the old ones are in `/var/backups/server-init-config`).
+
+```bash
+sudo bash -c 'cd /root/server-init-config && runner/update.sh --dry-run'
+sudo bash -c 'cd /root/server-init-config && runner/update.sh'
+```
+
+Post-checks (a skipped night and the first real reboot cannot be seen before they happen; these show that everything is in place):
+
+```bash
+systemctl list-timers 'h2ci-reboot-*' --no-pager
+sudo /usr/local/libexec/h2ci-maintenance reboot-plan
+sudo cat /var/lib/h2ci-reboot/state.json
+sudo systemctl start h2ci-telegram-notify@test.service
+```
+
+`reboot-plan` prints one line, for example `auto_reboot=on reboot=required plan=scheduled next=Tue 03:30 Europe/Kyiv paused_kernel=- last_outcome=- pending=no`. The next 11:00 report then shows the reboot plan. Turn it off and on (server, as `ops`), and stop it at once if needed:
+
+```bash
+printf 'AUTO_REBOOT=0\n' | sudo install -m 0644 -o root -g root /dev/stdin /etc/h2ci-reboot.conf
+sudo rm /etc/h2ci-reboot.conf
+sudo systemctl disable --now h2ci-reboot-window.timer
+```
+
+Lift a kernel pause by rebooting by hand after checking why the kernel did not boot (`sudo grubby --default-kernel`, `journalctl -b -1 -p err`). Roll back (the second command restores the files that were replaced; it does not delete new ones, so the rest is removed by hand, and only these four unit files and two drop-in directories):
+
+```bash
+sudo systemctl disable --now h2ci-reboot-window.timer h2ci-reboot-report.timer
+sudo bash -c 'cd /root/server-init-config && runner/update.sh --rollback'
+sudo rm -f /etc/systemd/system/h2ci-reboot-window.{service,timer} /etc/systemd/system/h2ci-reboot-report.{service,timer}
+sudo rm -r /etc/systemd/system/h2ci-telegram-notify@reboot.service.d /etc/systemd/system/h2ci-telegram-notify@boot.service.d
+sudo systemctl daemon-reload
+```
+
+If the GitHub runner is installed, also `sudo systemctl restart github-runner-ctl`. `/var/lib/h2ci-reboot` and the `gitlab-runner` graceful-stop drop-in can stay; the drop-in is the one the Sunday updater writes. Problems: `journalctl -u h2ci-reboot-window.service -u h2ci-reboot-report.service`.
 
 ## GitHub Actions runner (private repositories)
 
@@ -351,6 +421,7 @@ Runner-specific; the general table is in the [main README](../README.md#troubles
 | Runner offline in GitLab | `systemctl is-active gitlab-runner`, `sudo gitlab-runner verify`; the Cloud Firewall may block outbound HTTPS. |
 | No logs in Grafana | `health` shows whether Loki and Alloy are ready; `sudo docker compose -f /opt/logging/docker-compose.yml logs --tail 50 alloy`. |
 | `reboot` or `systemctl restart gitlab-runner` takes very long | After the weekly engine update has run once, the runner stops gracefully (`KillSignal=SIGQUIT`, no stop timeout): a reboot or restart waits until running jobs finish, bounded only by the GitLab job timeout. To force it now: `sudo systemctl kill -s SIGTERM gitlab-runner` (running jobs are lost). |
+| Telegram: "Automatic reboot skipped" (jobs still running) | The night run waited 30 minutes and did not force anything; it retries the next night. `sudo docker ps --filter label=com.gitlab.gitlab-runner.managed=true; sudo docker ps --filter label=io.server-init.github-runner=job` shows what is still running (leftover job containers keep it from ever draining: remove them after checking). |
 | GitHub job stays queued | `journalctl -u github-runner-ctl -n 50`: `jobs_queued` shows it was seen. Check the labels (`runs-on: [self-hosted, hetzner]`; a job with an extra label is not ours), that the repository is private and not excluded (`runner/install/github-runner.sh --self-test`), `GH_MAX_JOBS`, and `event=jit_failed` (a 422 names `GH_RUNNER_GROUP_ID`). |
 | `event=runner_update_required` / health "runner image is N days old" | The pinned runner image is too old for GitHub: bump `GHR_RUNNER_IMAGE` in `common/lib.sh` and run `runner/install/update.sh`. |
 | Buildx fails with `connection refused` or a TLS error | The BuildKit container did not start (`event=buildkit_missing`): `user.max_user_namespaces` must be above 0; on SELinux or AppArmor hosts see [the BuildKit trade-off](docs/github-runner.md#the-buildkit-trade-off). |

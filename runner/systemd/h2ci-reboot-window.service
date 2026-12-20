@@ -1,0 +1,21 @@
+[Unit]
+Description=Reboot h2ci in the night window when an update requires it (CI drained first)
+Wants=network-online.target
+After=network-online.target h2ci-server-update.service h2ci-daily-maintenance.service
+OnFailure=h2ci-telegram-notify@reboot-window.service
+
+# No sandbox, like h2ci-daily-maintenance.service: it drives docker and systemctl, writes the gitlab-runner graceful-stop
+# drop-in and requests the reboot. The RuntimeDirectory has no Preserve=: if this unit dies, the GitHub drain flag disappears
+# with it and the controller resumes by itself.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/h2ci-maintenance reboot
+# 0755: github-runner-ctl (user github-runner) must see the drain flag. report.json and delivery.json inside are 0600.
+RuntimeDirectory=h2ci-reboot-window
+RuntimeDirectoryMode=0755
+StateDirectory=h2ci-reboot
+StateDirectoryMode=0755
+# 30 min of draining, the controller stop, the Telegram messages and the 10 min wait for the reboot to start.
+TimeoutStartSec=60min
+StandardInput=null
+UMask=0077

@@ -495,6 +495,15 @@ check_updates() {
     else
       warn "h2ci daily maintenance is installed but the expected cron schedule is not active"
     fi
+    if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then
+      ok "automatic night reboot is off (/etc/h2ci-reboot.conf)"
+    else
+      for t in h2ci-reboot-window.timer h2ci-reboot-report.timer; do
+        if unit_exists "$t" && ! systemctl is-active --quiet "$t"; then
+          warn "${t} not active (automatic night reboot)"
+        fi
+      done
+    fi
   elif [[ -z "$found" ]]; then
     warn "no automatic update timer found (dnf-automatic, unattended-upgrades or zypper)"
   elif [[ "$found" == server-update.timer ]]; then

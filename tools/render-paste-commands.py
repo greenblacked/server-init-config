@@ -77,7 +77,8 @@ GITHUB_RUNNER = ["runner/install/github-runner.sh", "runner/scripts/github-runne
 SECURITY = ["common/security-tools.sh", "common/kali", "common/security-audit-run.sh", "common/security/kali/Dockerfile",
             "common/systemd/security-audit.service", "common/systemd/security-audit.timer",
             "common/systemd/security-freshclam.service", "common/systemd/security-freshclam.timer"]
-EVERYTHING = ["runner/install", "runner/scripts", "runner/systemd", "runner/stacks", "common"]
+# runner/cron and runner/polkit: update.sh syncs them on a host that has h2ci maintenance, and fails on a missing source.
+EVERYTHING = ["runner/install", "runner/scripts", "runner/systemd", "runner/stacks", "runner/cron", "runner/polkit", "common"]
 
 BLOCKS = [
     Block("users", "Users: admin, service accounts, SSH hardening",

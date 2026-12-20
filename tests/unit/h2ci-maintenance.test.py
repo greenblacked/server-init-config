@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -16,7 +17,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 update = runpy.run_path(str(ROOT / "runner/scripts/h2ci-maintenance"))["update"]
 daily = update.__globals__["daily"]
-render = runpy.run_path(str(ROOT / "runner/scripts/h2ci-telegram-notify"))["daily_maintenance"]
+notify = runpy.run_path(str(ROOT / "runner/scripts/h2ci-telegram-notify"))
+render = notify["daily_maintenance"]
+G = update.__globals__
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -187,6 +190,540 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("- +3 more (see DNF history)", lines)
         self.assertIn("Reboot: unknown", lines)
         self.assertEqual(len(actions), 3)
+
+
+GITLAB, GITHUB = "gitlab-runner.service", "github-runner-ctl.service"
+CLEANUP = "runner-weekly-cleanup.service"
+
+
+class RebootTests(unittest.TestCase):
+    """The night reboot window with everything outside the script replaced: no systemctl, docker, dnf or rpm runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))    # reboot_window() installs a handler
+        self.dir = Path(self.tmp.name)
+        (self.dir / "window").mkdir()
+        self.runs, self.sent, self.clock = [], [], [0]
+        self.counts = [(0, 0)]
+        self.stopped = set()
+        self.reboot_saw_flag = None
+        self.reboot_survived = False        # True: the host stays up after the reboot request
+        self.reboot_requested = False
+        self.overrides = {
+            "REBOOT_STATE": self.dir / "state.json", "WINDOW_DIR": self.dir / "window",
+            "GITHUB_DRAIN_FLAG": self.dir / "window" / "github-drain", "WINDOW_REPORT": self.dir / "window" / "report.json",
+            "WINDOW_RECEIPT": self.dir / "window" / "delivery.json", "ENGINE_HELD": self.dir / "held",
+            "LOCKS": tuple(str(self.dir / name) for name in ("engine.lock", "server.lock")),
+            "auto_reboot_setting": lambda: "on", "boot_id": lambda: "boot-1", "running_kernel": lambda: "6.12.0-1.el10",
+            "newest_kernel": lambda: "6.12.0-2.el10", "reboot_status": lambda: "required", "last_update_ok": lambda: True,
+            "unit_state": self.unit_state, "ci_job_counts": self.job_counts, "ensure_graceful_stop": lambda: True,
+            "run": self.run_stub, "send_report": self.send_stub,
+            "sleep": self.sleep, "monotonic": lambda: self.clock[0],
+        }
+
+    def unit_state(self, unit):
+        return "inactive" if unit in self.stopped or unit == CLEANUP else "active"
+
+    def job_counts(self):
+        return self.counts.pop(0) if len(self.counts) > 1 else self.counts[0]
+
+    def sleep(self, seconds):
+        if self.reboot_requested and not self.reboot_survived:
+            raise SystemExit(0)         # the shutdown ends the unit with SIGTERM, which the window turns into exit 0
+        self.clock[0] += seconds
+
+    def run_stub(self, *args):
+        self.runs.append(args[2:])      # without the systemctl path and --no-ask-password
+        if args[-2:] in (("stop", GITLAB), ("stop", GITHUB)):
+            self.stopped.add(args[-1])
+        if "reboot" in args:
+            self.reboot_saw_flag = G["GITHUB_DRAIN_FLAG"].exists()
+            self.reboot_requested = True
+        return 0
+
+    def send_stub(self, event, report, receipt, payload):
+        self.sent.append((event, payload))
+        return True
+
+    def window(self, **extra):
+        with patch.dict(G, {**self.overrides, **extra}):
+            try:
+                return G["reboot_window"]()
+            except SystemExit as exit:
+                return exit.code
+
+    def state(self):
+        return json.loads((self.dir / "state.json").read_text())
+
+    def write_state(self, **state):
+        (self.dir / "state.json").write_text(json.dumps({"version": 1, **state}))
+
+    def test_drains_ci_then_reboots_in_order(self):
+        self.counts = [(1, 0), (1, 0), (0, 0)]
+        self.assertEqual(self.window(), 0)
+        self.assertEqual(self.runs, [("--no-block", "stop", GITLAB), ("stop", GITHUB), ("--no-block", "reboot")])
+        self.assertTrue(self.reboot_saw_flag, "the GitHub drain flag exists when the reboot is requested")
+        self.assertEqual([event for event, _ in self.sent], ["reboot"])
+        self.assertEqual(self.sent[0][1], {"kind": "rebooting", "running_kernel": "6.12.0-1.el10",
+                                           "expected_kernel": "6.12.0-2.el10"})
+        state = self.state()
+        self.assertEqual(state["last_outcome"], "rebooting")
+        self.assertEqual(state["pending"]["boot_id"], "boot-1")
+        self.assertEqual(state["pending"]["expected_kernel"], "6.12.0-2.el10")
+        self.assertGreater(state["last_attempt"], 0)
+
+    def test_jobs_still_running_after_30_minutes_skip_and_restore(self):
+        self.counts = [(1, 0)]
+        self.assertEqual(self.window(), 0)
+        self.assertEqual(self.clock[0] >= 1800, True)
+        self.assertNotIn(("--no-block", "reboot"), self.runs)
+        self.assertIn(("--no-block", "start", GITLAB), self.runs)
+        self.assertNotIn(("--no-block", "start", GITHUB), self.runs, "the controller was never stopped")
+        self.assertFalse((self.dir / "window" / "github-drain").exists())
+        self.assertEqual(self.sent, [("reboot", {"kind": "skipped", "reason": "jobs", "gitlab_jobs": 1, "github_jobs": 0})])
+        state = self.state()
+        self.assertEqual((state["last_outcome"], state.get("pending")), ("skipped-jobs", None))
+        self.assertGreater(state["last_attempt"], 0)
+
+    def test_job_that_appears_after_the_controller_stopped_restores_everything(self):
+        self.counts = [(0, 0), (0, 0), (0, 1)]
+        self.stopped.add(GITLAB)
+        self.assertEqual(self.window(), 0)
+        self.assertIn(("--no-block", "start", GITHUB), self.runs)
+        self.assertEqual(self.sent[0][1]["reason"], "jobs")
+        self.assertNotIn(("--no-block", "reboot"), self.runs)
+        self.assertEqual(self.clock[0], G["DRAIN_POLL"], "the drain waits one poll after stopping the controller")
+
+    def test_runners_that_are_restarting_are_drained_too(self):
+        for unit, expected in ((GITLAB, ("--no-block", "stop", GITLAB)), (GITHUB, ("stop", GITHUB))):
+            with self.subTest(unit=unit):
+                self.runs.clear()
+                self.stopped.clear()
+                self.reboot_saw_flag = None
+                self.reboot_requested = False
+                (self.dir / "state.json").unlink(missing_ok=True)       # one attempt per night otherwise
+                self.stopped.update({GITLAB, GITHUB} - {unit})
+                self.counts = [(0, 0)]
+                states = lambda name: "inactive" if name in self.stopped or name == CLEANUP else "activating"
+                self.assertEqual(self.window(unit_state=states, ensure_graceful_stop=lambda: True), 0)
+                self.assertIn(expected, self.runs)
+                self.assertLess(self.runs.index(expected), self.runs.index(("--no-block", "reboot")))
+                self.assertTrue(self.reboot_saw_flag, "the drain flag exists although the controller is not active")
+
+    def test_a_runner_that_comes_back_before_the_reboot_blocks_it(self):
+        self.assertEqual(self.window(unit_state=lambda name: "activating" if name == GITHUB else "inactive"), 0)
+        self.assertNotIn(("--no-block", "reboot"), self.runs)
+        self.assertEqual(self.sent[0][1], {"kind": "skipped", "reason": "runner-restarted"})
+        self.assertEqual(self.state()["last_outcome"], "skipped-runner-restarted")
+        self.assertIn(("--no-block", "start", GITHUB), self.runs)
+
+    def test_weekly_cleanup_that_is_running_blocks_the_reboot(self):
+        self.assertEqual(self.window(unit_state=lambda name: "activating" if name == CLEANUP else
+                                     ("inactive" if name in self.stopped else "active")), 0)
+        self.assertNotIn(("--no-block", "reboot"), self.runs)
+        self.assertEqual(self.sent[0][1], {"kind": "skipped", "reason": "cleanup"})
+        self.assertEqual(self.state()["last_outcome"], "skipped-cleanup")
+        self.assertIn(("--no-block", "start", GITLAB), self.runs)
+
+    def test_a_reboot_that_does_not_happen_restores_the_runners(self):
+        self.reboot_survived = True
+        self.assertEqual(self.window(), 1)
+        self.assertGreaterEqual(self.clock[0], 600)
+        self.assertIn(("--no-block", "reboot"), self.runs)
+        self.assertEqual(self.sent[-1], ("reboot", {"kind": "skipped", "reason": "not-rebooted"}))
+        self.assertIn(("--no-block", "start", GITLAB), self.runs)
+        self.assertIn(("--no-block", "start", GITHUB), self.runs)
+        self.assertFalse((self.dir / "window" / "github-drain").exists())
+        state = self.state()
+        self.assertEqual((state["last_outcome"], state["pending"]), ("not-rebooted", None))
+
+    def test_failed_or_unknown_update_never_reboots(self):
+        self.assertEqual(self.drain_must_not_run(last_update_ok=lambda: False), 0)
+        self.assertEqual(self.sent[0][1], {"kind": "skipped", "reason": "update"})
+        self.assertEqual(self.state()["last_outcome"], "skipped-update")
+        health = self.dir / "health"
+        for text, expected in (("time=1 outcome=applied reboot=required changes=3\n", True),
+                               ("time=1 outcome=unchanged reboot=required changes=0\n", True),
+                               ("time=1 outcome=partial reboot=required changes=2\n", False),
+                               ("time=1 outcome=unverified reboot=required changes=?\n", False),
+                               ("time=1 outcome=failed reboot=unknown changes=?\n", False), ("", False)):
+            health.write_text(text)
+            with patch.dict(G, {"HEALTH_STATE": health}):
+                self.assertIs(G["last_update_ok"](), expected, text)
+        with patch.dict(G, {"HEALTH_STATE": self.dir / "absent"}):
+            self.assertIs(G["last_update_ok"](), False)
+
+    def test_sigterm_unwinds_so_that_the_runners_are_restored(self):
+        for kwargs, expected in (({"reboot_status": lambda: "not needed"}, 143),    # returned before any reboot request
+                                 ({}, 0)):                                          # the reboot was requested: the shutdown is no failure
+            with self.subTest(expected=expected):
+                (self.dir / "state.json").unlink(missing_ok=True)       # one attempt per night otherwise
+                self.reboot_requested = False
+                self.window(**kwargs)
+                handler = signal.getsignal(signal.SIGTERM)
+                with self.assertRaises(SystemExit) as stopped:
+                    handler(signal.SIGTERM, None)
+                self.assertEqual(stopped.exception.code, expected)
+
+    def test_docker_error_skips_before_touching_anything(self):
+        self.counts = [None]
+        self.assertEqual(self.window(), 0)
+        self.assertEqual([run for run in self.runs if "stop" in run], [])
+        self.assertEqual(self.sent[0][1]["reason"], "docker")
+        self.assertEqual(self.state()["last_outcome"], "skipped-docker")
+
+    def test_graceful_stop_not_possible_skips_before_touching_anything(self):
+        self.assertEqual(self.window(ensure_graceful_stop=lambda: False), 0)
+        self.assertEqual([run for run in self.runs if "stop" in run], [])
+        self.assertEqual(self.sent[0][1]["reason"], "graceful-stop")
+
+    def test_an_error_while_draining_still_restores_the_runners(self):
+        def broken(touched):
+            touched["gitlab"] = True
+            G["GITHUB_DRAIN_FLAG"].write_text("")
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            self.window(drain=broken)
+        self.assertIn(("--no-block", "start", GITLAB), self.runs)
+        self.assertFalse((self.dir / "window" / "github-drain").exists())
+
+    def test_failed_reboot_request_restores_and_fails(self):
+        original = self.run_stub
+        self.assertEqual(self.window(run=lambda *a: (original(*a), 1 if "reboot" in a else 0)[1]), 1)
+        self.assertIn(("--no-block", "start", GITLAB), self.runs)
+        state = self.state()
+        self.assertEqual((state["last_outcome"], state["pending"]), ("failed", None))
+
+    def drain_must_not_run(self, **extra):
+        return self.window(drain=lambda touched: self.fail("drained although a guard applies"), **extra)
+
+    def test_guards_never_drain(self):
+        self.assertEqual(self.drain_must_not_run(auto_reboot_setting=lambda: "off"), 0)
+        self.assertEqual(self.drain_must_not_run(auto_reboot_setting=lambda: "invalid"), 0)
+        self.assertEqual(self.drain_must_not_run(reboot_status=lambda: "not needed"), 0)
+        self.assertEqual(self.state()["last_outcome"], "not-needed")
+        self.assertEqual(self.drain_must_not_run(reboot_status=lambda: "unknown"), 0)
+        self.assertEqual(self.state()["last_outcome"], "unknown")
+        self.write_state(last_attempt=int(time.time()) - 3600)
+        self.assertEqual(self.drain_must_not_run(), 0)           # one attempt per night
+        self.write_state(paused_kernel="6.12.0-2.el10")
+        self.assertEqual(self.drain_must_not_run(), 0)
+        self.assertEqual(self.state()["last_outcome"], "paused")
+        self.write_state()
+        (self.dir / "held").write_text("reason=x\n")
+        self.assertEqual(self.drain_must_not_run(), 0)
+        self.assertEqual(self.sent[-1][1], {"kind": "skipped", "reason": "held"})
+        (self.dir / "held").unlink()
+        self.write_state(last_outcome="x")
+        self.assertEqual(self.drain_must_not_run(), 1)           # an invalid state file refuses the reboot
+        self.assertEqual(self.runs, [])
+
+    def test_a_newer_kernel_lifts_the_pause(self):
+        self.write_state(paused_kernel="6.12.0-1.el10", last_outcome="paused")
+        self.assertEqual(self.window(), 0)
+        self.assertIsNone(self.state()["paused_kernel"])
+        self.assertIn(("--no-block", "reboot"), self.runs)
+
+    def test_busy_maintenance_lock_skips(self):
+        with open(self.overrides["LOCKS"][1], "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.drain_must_not_run(), 0)
+        self.assertEqual(self.sent[0][1], {"kind": "skipped", "reason": "busy"})
+        self.assertEqual(self.state()["last_outcome"], "skipped-busy")
+
+    def test_host_that_did_not_reboot_is_reported_once(self):
+        self.write_state(pending={"boot_id": "boot-1", "expected_kernel": "k", "running_kernel": "k", "time": int(time.time()) - 60})
+        self.assertEqual(self.drain_must_not_run(), 0)
+        self.assertEqual(self.sent, [])
+        self.write_state(pending={"boot_id": "boot-1", "expected_kernel": "k", "running_kernel": "k", "time": int(time.time()) - 7200})
+        self.assertEqual(self.drain_must_not_run(), 0)
+        self.assertEqual(self.sent[0][1], {"kind": "skipped", "reason": "not-rebooted"})
+        self.assertEqual([run for run in self.runs if "start" in run], [("--no-block", "start", GITHUB), ("--no-block", "start", GITLAB)],
+                         "the runners that the drain of the first night stopped start again")
+        state = self.state()
+        self.assertEqual((state["last_outcome"], state["pending"]), ("not-rebooted", None))
+        self.write_state(pending={"boot_id": "boot-0", "expected_kernel": "k", "running_kernel": "k", "time": int(time.time()) - 60})
+        self.assertEqual(self.drain_must_not_run(), 0)           # booted, the boot report has not run yet
+
+    def test_graceful_stop_dropin(self):
+        ensure = G["ensure_graceful_stop"]
+        dropin = self.dir / "sub" / "graceful-stop.conf"
+        shown = ["KillSignal=3\nTimeoutStopUSec=infinity\n"]
+        runs = []
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with patch.dict(G, {"GRACEFUL_DROPIN": dropin, "run": lambda *a: runs.append(a[2:]) or 0,
+                            "capture": lambda *a, **k: shown[0]}):
+            self.assertTrue(ensure())
+            self.assertEqual(dropin.read_text(), "[Service]\nKillSignal=SIGQUIT\nTimeoutStopSec=infinity\n")
+            self.assertEqual(dropin.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(dropin.parent.stat().st_mode & 0o777, 0o755, "not cut by the unit's UMask=0077")
+            self.assertEqual(runs, [("daemon-reload",)])
+            self.assertTrue(ensure())
+            self.assertEqual(runs, [("daemon-reload",)], "an existing correct drop-in is not rewritten")
+            shown[0] = "KillSignal=15\nTimeoutStopUSec=infinity\n"
+            self.assertFalse(ensure())
+            shown[0] = None
+            self.assertFalse(ensure())
+
+    def test_setting_file(self):
+        setting = G["auto_reboot_setting"]
+        me = os.getuid()
+        path = self.dir / "h2ci-reboot.conf"
+        self.assertEqual(setting(path, me), "on")
+        for text, expected in (("AUTO_REBOOT=0\n", "off"), ("# comment\n\nAUTO_REBOOT=1\n", "on"), ("AUTO_REBOOT=2\n", "invalid"),
+                               ("", "invalid"), ("AUTO_REBOOT=0\nAUTO_REBOOT=1\n", "invalid"), ("junk\n", "invalid"),
+                               ("AUTO_REBOOT=0 # no\n", "invalid")):
+            path.write_text(text)
+            path.chmod(0o644)
+            self.assertEqual(setting(path, me), expected, text)
+        path.write_text("AUTO_REBOOT=0\n")
+        path.chmod(0o666)
+        self.assertEqual(setting(path, me), "invalid", "writable by others")
+        path.chmod(0o644)
+        self.assertEqual(setting(path, me + 1), "invalid", "not owned by root")
+        link = self.dir / "link"
+        link.symlink_to(path)
+        self.assertEqual(setting(link, me), "invalid", "a symlink is not followed")
+
+    def test_state_file_is_validated(self):
+        load = G["load_reboot_state"]
+        path = self.dir / "state.json"
+        self.assertEqual(load(path), {})
+        for text, valid in (('{"version": 1, "last_outcome": "paused"}', True), ("{", False), ("[]", False),
+                            ('{"last_outcome": "other"}', False), ('{"last_outcome": []}', False), ('{"last_attempt": "x"}', False),
+                            ('{"paused_kernel": "a b"}', False), ('{"pending": {"boot_id": "x"}}', False),
+                            ('{"pending": {"boot_id": "b-1", "expected_kernel": "", "running_kernel": "k", "time": 1}}', True)):
+            path.write_text(text)
+            self.assertEqual(load(path) is not None, valid, text)
+
+    def test_plan_for_the_daily_report(self):
+        plan = G["reboot_plan"]
+        state = {}
+        env = {"auto_reboot_setting": lambda: "on", "load_reboot_state": lambda: state,
+               "newest_kernel": lambda: "k2", "unit_state": lambda unit: "active", "last_update_ok": lambda: True}
+        with patch.dict(G, env):
+            self.assertEqual(plan(), ("scheduled", None))
+            state["paused_kernel"] = "k2"
+            self.assertEqual(plan(), ("paused", "k2"))
+            state["paused_kernel"] = "k1"
+            self.assertEqual(plan(), ("scheduled", None), "a newer kernel is not paused")
+        with patch.dict(G, {**env, "unit_state": lambda unit: "inactive"}):
+            self.assertEqual(plan(), ("timer-inactive", None))
+        with patch.dict(G, {**env, "last_update_ok": lambda: False}):
+            self.assertEqual(plan(), ("update-failed", None))
+        with patch.dict(G, {**env, "auto_reboot_setting": lambda: "off"}):
+            self.assertEqual(plan(), ("disabled", None))
+        with patch.dict(G, {**env, "auto_reboot_setting": lambda: "invalid"}):
+            self.assertEqual(plan(), ("config-invalid", None))
+        with patch.dict(G, {**env, "load_reboot_state": lambda: None}):
+            self.assertEqual(plan(), ("state-invalid", None))
+
+    def test_daily_report_carries_the_plan_only_when_a_reboot_is_required(self):
+        for reboot, expected in (("required", "scheduled"), ("not needed", None)):
+            report = self.dir / f"report-{reboot}"
+            freshness = self.dir / f"freshness-{reboot}"
+            receipt = self.dir / "delivery"
+            calls = []
+
+            def run(*args):
+                calls.append(args[-1])
+                if len(calls) == 1:
+                    (self.dir / "result").write_text(json.dumps({"update": "applied", "packages": ["Updated x.noarch 1-1"],
+                                                                 "reboot": reboot, "finished_ns": 11}))
+                if len(calls) == 2:
+                    freshness.write_text("{}")
+                if len(calls) == 3:
+                    receipt.write_text(json.dumps({"run_id": json.loads(report.read_text())["run_id"], "message_id": 3}))
+                return 0
+
+            with patch.dict(G, {"UPDATE_RESULT": self.dir / "result", "DAILY_REPORT": report, "DELIVERY_RECEIPT": receipt,
+                                "FRESH_REPORT": freshness, "run": run,
+                                "reboot_plan": lambda: ("scheduled", None), "next_window": lambda: "Mon 03:30 Europe/Kyiv"}), \
+                 patch.object(G["time"], "monotonic_ns", return_value=10):
+                self.assertEqual(G["daily"](), 0)
+            recorded = json.loads(report.read_text())
+            self.assertEqual(recorded.get("reboot_plan"), expected)
+            self.assertEqual(recorded.get("reboot_window"), "Mon 03:30 Europe/Kyiv" if expected else None)
+
+    def test_missing_runtime_directories_are_messages(self):
+        main = G["main"]
+        for command, name, unit in (("reboot", "WINDOW_DIR", "h2ci-reboot-window.service"),
+                                    ("boot-report", "BOOT_DIR", "h2ci-reboot-report.service")):
+            calls = []
+            with self.subTest(command=command), patch.object(os, "geteuid", return_value=0), \
+                 patch.object(sys, "argv", ["h2ci-maintenance", command]), \
+                 patch.dict(main.__globals__, {name: self.dir / "absent", "reboot_window": lambda: calls.append(1),
+                                               "boot_report": lambda: calls.append(1)}), \
+                 patch("sys.stderr") as stderr:
+                self.assertEqual(main(), 2)
+            self.assertIn(f"systemctl start {unit}", "".join(call.args[0] for call in stderr.write.call_args_list))
+            self.assertEqual(calls, [])
+
+
+class BootReportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.sent, self.waits, self.deliver = [], [], True
+        self.overrides = {
+            "REBOOT_STATE": self.dir / "state.json", "boot_id": lambda: "boot-2", "running_kernel": lambda: "k2",
+            "failed_units": lambda: [], "stopped_containers": lambda: [], "unit_state": lambda unit: "active",
+            "send_report": self.send_stub, "sleep": self.waits.append,
+        }
+
+    def send_stub(self, event, report, receipt, payload):
+        self.sent.append((event, payload))
+        return self.deliver
+
+    def report(self, **state):
+        (self.dir / "state.json").write_text(json.dumps({"version": 1, **state}))
+        with patch.dict(G, self.overrides):
+            rc = G["boot_report"]()
+        return rc, json.loads((self.dir / "state.json").read_text())
+
+    def pending(self, expected="k2"):
+        return {"boot_id": "boot-1", "expected_kernel": expected, "running_kernel": "k1", "time": 1}
+
+    def test_expected_kernel_booted(self):
+        rc, state = self.report(pending=self.pending(), last_outcome="rebooting")
+        self.assertEqual(rc, 0)
+        self.assertEqual([event for event, _ in self.sent], ["boot"])
+        payload = self.sent[0][1]
+        self.assertTrue(payload["kernel_ok"])
+        self.assertEqual((payload["running_kernel"], payload["expected_kernel"]), ("k2", "k2"))
+        self.assertEqual(payload["services"]["gitlab_runner"], "active")
+        self.assertEqual((state["pending"], state["last_outcome"], state["last_seen_boot"]), (None, "rebooted", "boot-2"))
+        self.assertIsNone(state["paused_kernel"])
+
+    def test_kernel_that_did_not_boot_pauses_automatic_reboots(self):
+        rc, state = self.report(pending=self.pending(expected="k3"))
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.sent[0][1]["kernel_ok"])
+        self.assertEqual((state["paused_kernel"], state["last_outcome"]), ("k3", "kernel-mismatch"))
+
+    def test_manual_reboot_lifts_the_pause_without_a_message(self):
+        rc, state = self.report(last_seen_boot="boot-1", paused_kernel="k3")
+        self.assertEqual((rc, self.sent), (0, []))
+        self.assertEqual((state["paused_kernel"], state["last_seen_boot"]), (None, "boot-2"))
+
+    def test_same_boot_changes_nothing(self):
+        rc, state = self.report(last_seen_boot="boot-2", paused_kernel="k3")
+        self.assertEqual((rc, self.sent, state["paused_kernel"]), (0, [], "k3"))
+        rc, state = self.report(pending={**self.pending(), "boot_id": "boot-2"})
+        self.assertEqual((rc, self.sent), (0, []), "a pending reboot of this very boot has not happened")
+        self.assertIsNotNone(state["pending"])
+
+    def test_undelivered_report_is_retried_twice_then_fails(self):
+        self.deliver = False
+        rc, state = self.report(pending=self.pending())
+        self.assertEqual((rc, len(self.sent), self.waits), (1, 3, [60, 60]))
+        self.assertIsNone(state["pending"], "the state is saved before sending: no second report after a retry elsewhere")
+
+    def test_invalid_state_fails(self):
+        rc, _ = self.report(last_outcome="bogus")
+        self.assertEqual((rc, self.sent), (1, []))
+
+
+class RebootMessageTests(unittest.TestCase):
+    def test_reboot_messages(self):
+        text = notify["reboot_text"]
+        self.assertIn("Kernel: 6.12.0-1.el10 -> 6.12.0-2.el10",
+                      text({"kind": "rebooting", "running_kernel": "6.12.0-1.el10", "expected_kernel": "6.12.0-2.el10"}))
+        self.assertIn("(no kernel change)", text({"kind": "rebooting", "running_kernel": "k", "expected_kernel": ""}))
+        message = text({"kind": "skipped", "reason": "jobs", "gitlab_jobs": 2, "github_jobs": 0})
+        self.assertIn("GitLab: 2, GitHub: 0", message)
+        self.assertIn("Nothing was stopped by force", message)
+        for reason in ("docker", "busy", "held", "update", "graceful-stop", "cleanup", "runner-restarted", "not-rebooted"):
+            self.assertIn("Automatic reboot", text({"kind": "skipped", "reason": reason}))
+        for bad in ({"kind": "other"}, {"kind": "skipped", "reason": "x y"}, {"kind": "skipped", "reason": "jobs"},
+                    {"kind": "skipped", "reason": "jobs", "gitlab_jobs": -1, "github_jobs": 0},
+                    {"kind": "skipped", "reason": "jobs", "gitlab_jobs": True, "github_jobs": 0},
+                    {"kind": "rebooting", "running_kernel": "a b", "expected_kernel": ""}):
+            with self.assertRaises((ValueError, KeyError), msg=bad):
+                text(bad)
+
+    def test_boot_messages(self):
+        text = notify["boot_text"]
+        good = {"kernel_ok": True, "running_kernel": "k2", "expected_kernel": "k2", "failed_units": [],
+                "stopped_containers": [], "services": {"gitlab_runner": "active", "docker": "active",
+                                                       "github_runner": "not installed", "isolation": "active"}}
+        message = text(good)
+        self.assertNotIn("Action needed", message)
+        self.assertIn("Kernel: k2 (as expected)", message)
+        self.assertIn("Failed units: none", message)
+        bad = {**good, "kernel_ok": False, "running_kernel": "k1", "expected_kernel": "k2", "failed_units": ["a.service"],
+               "stopped_containers": ["grafana"], "services": {**good["services"], "gitlab_runner": "failed"}}
+        message = text(bad)
+        for want in ("Kernel k2 did not boot (running k1)", "Check failed units: a.service", "Check GitLab Runner (failed)",
+                     "Check containers that are not running: grafana", "Kernel: k1 (expected k2)"):
+            self.assertIn(want, message)
+        self.assertIn("Failed units: unknown", text({**good, "failed_units": None}))
+        for broken in ({**good, "kernel_ok": 1}, {**good, "failed_units": ["a b"]}, {**good, "stopped_containers": ["-x"]},
+                       {**good, "services": {**good["services"], "docker": "weird"}}, {**good, "running_kernel": ""}):
+            with self.assertRaises(ValueError):
+                text(broken)
+
+    def test_daily_report_says_what_happens_to_the_reboot(self):
+        base = {"update": "applied", "packages": ["p"], "reboot": "required", "freshness": "refreshed"}
+        lines, actions = render({**base, "reboot_plan": "scheduled", "reboot_window": "Mon 03:30 Europe/Kyiv"})
+        self.assertIn("Reboot: required — automatic reboot scheduled Mon 03:30 Europe/Kyiv, after draining CI", lines)
+        self.assertEqual(actions, [])
+        lines, _ = render({**base, "reboot_plan": "scheduled", "reboot_window": "not a time"})
+        self.assertIn("scheduled for the next night window", "\n".join(lines))
+        lines, actions = render({**base, "reboot_plan": "disabled"})
+        self.assertIn("automatic reboot is off in /etc/h2ci-reboot.conf", "\n".join(lines))
+        self.assertEqual(actions, ["Schedule the required reboot"])
+        lines, actions = render({**base, "reboot_plan": "update-failed"})
+        self.assertIn("the last OS update did not finish cleanly", "\n".join(lines))
+        self.assertEqual(actions, ["Check the OS update result, then schedule the required reboot"])
+        lines, actions = render({**base, "reboot_plan": "paused", "paused_kernel": "6.12.0-2.el10"})
+        self.assertIn("paused: kernel 6.12.0-2.el10 did not boot", "\n".join(lines))
+        self.assertEqual(actions, ["Reboot manually after checking why kernel 6.12.0-2.el10 did not boot"])
+        lines, actions = render(base)
+        self.assertIn("Reboot: required — not performed", lines)
+        self.assertEqual(actions, ["Schedule the required reboot"])
+        _, actions = render({**base, "reboot": "not needed", "reboot_plan": "scheduled"})
+        self.assertEqual(actions, [])
+
+    def test_main_sends_the_payload_and_writes_the_receipt(self):
+        main = notify["main"]
+        for event, name, payload in (
+                ("reboot", "reboot.json", {"kind": "skipped", "reason": "busy"}),
+                ("boot", "boot.json", {"kernel_ok": True, "running_kernel": "k", "expected_kernel": "k", "failed_units": [],
+                                       "stopped_containers": [], "services": {"gitlab_runner": "active", "docker": "active",
+                                                                              "github_runner": "active", "isolation": "active"}})):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                run_id = "a" * 32
+                (directory / name).write_text(json.dumps({**payload, "run_id": run_id}))
+                receipt = directory / "delivery.json"
+                sent = []
+
+                def send(token, chat, text, sleep=None):
+                    sent.append(text)
+                    return 200, {"ok": True, "result": {"chat": {"id": 42}, "message_id": 7}}
+
+                with patch.dict(main.__globals__, {"load_credentials": lambda: ("123:abc\n42\n", None, None),
+                                                   "send_message": send, "PAYLOADS": {**notify["PAYLOADS"], event: (name, receipt)}}), \
+                     patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(directory)}), \
+                     patch.object(sys, "argv", ["h2ci-telegram-notify", event]):
+                    self.assertEqual(main(), 0)
+                self.assertTrue(sent[0].startswith("[h2ci] "))
+                self.assertEqual(json.loads(receipt.read_text()), {"run_id": run_id, "message_id": 7})
+                self.assertFalse((directory / "delivery.json.tmp").exists())
+                (directory / name).write_text(json.dumps({"kind": "bogus", "run_id": run_id}))
+                receipt.unlink()
+                with patch.dict(main.__globals__, {"load_credentials": lambda: ("123:abc\n42\n", None, None),
+                                                   "send_message": send, "PAYLOADS": {**notify["PAYLOADS"], event: (name, receipt)}}), \
+                     patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(directory)}), \
+                     patch.object(sys, "argv", ["h2ci-telegram-notify", event]), patch("sys.stderr"):
+                    self.assertEqual(main(), 1, "an invalid payload is never sent")
+                self.assertFalse(receipt.exists())
 
 
 if __name__ == "__main__":

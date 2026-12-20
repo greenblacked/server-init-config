@@ -18,11 +18,15 @@
 # Config: /etc/github-runner/config.env (GHR_CONFIG overrides; no secrets), key: GH_KEY_FILE (default /etc/github-runner/app.pem).
 # State: GHR_STATE_DIR (default /run/github-runner): status.json (read by health), jobs/<pod>/ (per-pod secrets, mode 0700 parent), cache/.
 # Log: one "level=... event=..." line per decision to stderr (the journal); tokens, the JIT config and the key are never logged.
+# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones; running jobs are never touched.
 # Exit codes: 0 ok, 1 runtime error, 2 usage or invalid config.
 set -Eeuo pipefail
 
 CONFIG="${GHR_CONFIG:-/etc/github-runner/config.env}"
 STATE_DIR="${GHR_STATE_DIR:-/run/github-runner}"
+# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods are removed;
+# busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears with that unit.
+DRAIN_FLAG="${GHR_DRAIN_FLAG:-/run/h2ci-reboot-window/github-drain}"
 LABEL_JOB=io.server-init.github-runner       # value "job" on every container of a pod (the idle gates and health look for it)
 LABEL_ROLE=io.server-init.github-runner.role
 LABEL_POD=io.server-init.github-runner.pod
@@ -582,6 +586,9 @@ manage_pods() {
           kill_pod "$pod" "$repo" "$rid" idle_timeout
         elif [[ "$busy" == false ]] && ! is_served "$repo"; then
           kill_pod "$pod" "$repo" "$rid" repo_not_served
+        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]]; then
+          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts)
+          kill_pod "$pod" "$repo" "$rid" drain
         else
           IDLE=$((IDLE + 1)); IDLE_BY_REPO[$repo]=$(( ${IDLE_BY_REPO[$repo]:-0} + 1 ))
         fi
@@ -841,6 +848,7 @@ queued_jobs() {
 
 discover() {
   local repo run job n need rc
+  if [[ -e "$DRAIN_FLAG" ]]; then say info discovery_paused "reason=drain"; return 0; fi
   if (( ACTIVE >= MAX_JOBS )); then return 0; fi
   if (( $(date +%s) < BACKOFF_UNTIL )); then say info discovery_paused "reason=backoff" "until=${BACKOFF_UNTIL}"; return 0; fi
   if [[ "$RATE_REMAINING" =~ ^[0-9]+$ ]] && (( RATE_REMAINING < RATE_STOP )); then
