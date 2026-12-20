@@ -1,0 +1,16 @@
+[Unit]
+Description=Report to Telegram after an automatic h2ci reboot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/h2ci-maintenance boot-report
+RuntimeDirectory=h2ci-reboot-report
+RuntimeDirectoryMode=0700
+StateDirectory=h2ci-reboot
+StateDirectoryMode=0755
+# Up to three delivery attempts one minute apart.
+TimeoutStartSec=10min
+StandardInput=null
+UMask=0077
