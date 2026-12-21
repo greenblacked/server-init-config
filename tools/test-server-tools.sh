@@ -151,7 +151,7 @@ rm -f "$T/bin/df" "$T/pct" "$T/pct-after"
 # ---------------------------------------------------------------- update
 section "update"
 UPD="$S/server-update.sh"
-export SERVER_UPDATE_STATE="$T/ustate"
+export SERVER_UPDATE_STATE="$T/ustate" SERVER_UNIT_DIR="$T/units"; mkdir -p "$SERVER_UNIT_DIR"   # hermetic: never read the real h2ci units
 printf '' > "$T/conf"
 cat > "$T/bin/dnf" <<DNF
 #!/usr/bin/env bash
@@ -211,6 +211,19 @@ rm -f "$T/ustate/reboot-pending"; reset_calls; bash "$UPD" --security >/dev/null
 check "manual run without --reboot never reboots, writes no marker" '! calls systemctl | grep -q "^reboot" && [[ ! -e $T/ustate/reboot-pending ]]'
 reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1
 check "manual --reboot writes the marker with auto=0" 'calls systemctl | grep -q "^reboot" && grep -q " auto=0$" "$T/ustate/reboot-pending"'
+# an h2ci host: --scheduled never reboots (h2ci-reboot-window owns it), a manual --reboot still works
+touch "$T/needreboot"; rm -f "$T/ustate/reboot-pending" "$T/ustate/reboot-blocked"
+for u in h2ci-server-update.service h2ci-daily-maintenance.service; do
+  : > "$SERVER_UNIT_DIR/$u"; reset_calls
+  out=$(bash "$UPD" --security --scheduled 2>&1)
+  check "h2ci host ($u) + --scheduled + need: no reboot, owned by h2ci-reboot-window" '! calls systemctl | grep -q "^reboot" && [[ ! -e $T/ustate/reboot-pending ]] && grep -q "owned by h2ci-reboot-window" <<<"$out" && calls server-notify | grep -q "REBOOT PENDING .*h2ci-reboot-window reboots in the night window" && ! calls server-notify | grep -q "run: srv update --reboot"'
+  rm -f "$SERVER_UNIT_DIR/$u"
+done
+: > "$SERVER_UNIT_DIR/h2ci-server-update.service"; reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1
+check "h2ci host + manual --reboot: still reboots" 'calls systemctl | grep -q "^reboot"'
+rm -f "$SERVER_UNIT_DIR/h2ci-server-update.service" "$T/ustate/reboot-pending"; reset_calls; bash "$UPD" --security --scheduled >/dev/null 2>&1
+check "no h2ci unit: --scheduled reboots again" 'calls systemctl | grep -q "^reboot"'
+rm -f "$T/ustate/reboot-pending"
 # boot report
 stub docker 'if [[ "$1" == info ]]; then exit 0; fi; printf "c1\nc2\n"'
 rm -f "$T/ustate/reboot-pending" "$T/ustate/reboot-blocked"; reset_calls
@@ -239,7 +252,7 @@ bash "$UPD" --check --reboot >/dev/null 2>&1; rc=$?
 check "--check with --reboot rejected (exit 2)" '[[ $rc -eq 2 ]]'
 touch "$T/nocache"; reset_calls; out=$(bash "$UPD" --check 2>&1)
 check "needs-restarting retried without -C when -C is unsupported" 'calls dnf | grep -q "needs-restarting -r" && grep -q "reboot needed: yes" <<<"$out"'
-unset SERVER_UPDATE_STATE SERVER_INIT_CONF SERVER_SBIN SERVER_CLEANUP_STATE
+unset SERVER_UPDATE_STATE SERVER_UNIT_DIR SERVER_INIT_CONF SERVER_SBIN SERVER_CLEANUP_STATE
 rm -f "$T/bin/dnf" "$T/bin/rpm" "$T/sbin"/*
 
 # ---------------------------------------------------------------- srv
