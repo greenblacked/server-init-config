@@ -82,9 +82,13 @@ the commands start fixed, root-owned systemd services. `freshness --check` reads
 the cached report without refreshing it. The 11:00 Europe/Kyiv cron runs the OS
 update, refreshes freshness, then sends the daily Telegram report. It replaces
 the morning `dnf-automatic.timer`; Docker and GitLab Runner remain on the guarded
-Sunday updater. The daily workflow reports reboot requirements without rebooting.
+Sunday updater. When an update requires a reboot, the host reboots at 03:30
+Europe/Kyiv after draining CI (running jobs are never killed; a skipped night is
+retried the next night); the 11:00 report says when, and `/etc/h2ci-reboot.conf`
+opts out, see [Automatic reboot on h2ci](runner/README.md#automatic-reboot-on-h2ci).
 Investigate failures in `h2ci-server-update.service`, `server-freshness.service`,
-or `h2ci-daily-maintenance.service` in the system journal. When intentionally
+`h2ci-daily-maintenance.service`, `h2ci-reboot-window.service` or
+`h2ci-reboot-report.service` in the system journal. When intentionally
 changing managed stack files, update the reviewed root-owned freshness reference
 under `/etc/server-freshness/reference/runner/stacks`; the unprivileged checkout
 is not the scheduled service's drift baseline.

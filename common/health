@@ -474,7 +474,7 @@ check_firewall() {
 
 check_updates() {
   section "Updates and reboot"
-  local t found="" n pending="" applies=0 conf
+  local t found="" n pending="" applies=0 conf reboot_setting
   for t in server-update.timer dnf5-automatic.timer dnf-automatic-install.timer dnf-automatic.timer apt-daily-upgrade.timer; do
     unit_exists "$t" || continue
     systemctl is-enabled --quiet "$t" 2>/dev/null || systemctl is-active --quiet "$t" 2>/dev/null || continue
@@ -494,6 +494,26 @@ check_updates() {
       [[ -z "$found" ]] || warn "h2ci daily maintenance and ${found} are both enabled"
     else
       warn "h2ci daily maintenance is installed but the expected cron schedule is not active"
+    fi
+    # The script decides what the file means (owner, mode, exactly one setting line); only without root, or without the
+    # script, health falls back to looking for the line itself and cannot see an invalid file.
+    reboot_setting=""
+    if (( EUID == 0 )) && [[ -x /usr/local/libexec/h2ci-maintenance ]]; then
+      reboot_setting=$(timeout 10 /usr/local/libexec/h2ci-maintenance reboot-setting 2>/dev/null | sed -n 's/^auto_reboot=\([a-z]*\)$/\1/p' | head -1 || true)
+    fi
+    if [[ -z "$reboot_setting" ]]; then
+      if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then reboot_setting=off; else reboot_setting=on; fi
+    fi
+    if [[ "$reboot_setting" == invalid ]]; then
+      warn "/etc/h2ci-reboot.conf is invalid: the automatic night reboot never runs (root-owned, not writable by others, exactly one line AUTO_REBOOT=0 or AUTO_REBOOT=1)"
+    elif [[ "$reboot_setting" == off ]]; then
+      ok "automatic night reboot is off (/etc/h2ci-reboot.conf)"
+    else
+      for t in h2ci-reboot-window.timer h2ci-reboot-report.timer; do
+        if unit_exists "$t" && ! systemctl is-active --quiet "$t"; then
+          warn "${t} not active (automatic night reboot)"
+        fi
+      done
     fi
   elif [[ -z "$found" ]]; then
     warn "no automatic update timer found (dnf-automatic, unattended-upgrades or zypper)"
@@ -527,9 +547,11 @@ check_updates() {
 
   local reboot=0 latest running
   running=$(uname -r)
-  if [[ -f /var/run/reboot-required ]]; then
+  local rr="${HEALTH_REBOOT_REQUIRED:-/var/run/reboot-required}"
+  if [[ -f "$rr" ]]; then
     reboot=1
-    pending=$(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null || true)
+    # the .pkgs file is optional (Fedora has the flag without it); a failed < reports before 2>/dev/null applies, so test it first
+    pending=""; [[ -f "$rr.pkgs" && -r "$rr.pkgs" ]] && pending=$(tr '\n' ' ' < "$rr.pkgs" 2>/dev/null || true)
     warn "reboot required after package updates${pending:+ (${pending% })}"
   fi
   if (( QUICK == 0 && LIMITED == 0 && reboot == 0 )); then

@@ -531,6 +531,61 @@ test_idle_pod_is_killed_after_the_idle_timeout_and_its_runner_deleted() {
   assert_eq "$(calls_to 'DELETE /repos/octo/ok/actions/runners/600 204')" 1
 }
 
+test_drain_flag_starts_no_pod() {
+  setup_ctl
+  export GHR_DRAIN_FLAG="$T/drain"; : > "$GHR_DRAIN_FLAG"
+  repos_fx "$(repo_json ok true private false)"; none_runners_for ok
+  queued_fx ok 7 "{\"jobs\":[$(job_json 70 queued null '["self-hosted","hetzner"]')]}"; jit_fx ok 555
+  ctl_once; assert_eq "$RC" 0
+  assert_eq "$(calls_to 'generate-jitconfig')" 0 "no runner is created while the night reboot drains"
+  grep -q "event=discovery_paused.*reason=drain" "$T/out" || { cat "$T/out" >&2; return 1; }
+  rm -f "$GHR_DRAIN_FLAG"
+  ctl_once; assert_eq "$RC" 0
+  assert_eq "$(calls_to 'POST /repos/octo/ok/actions/runners/generate-jitconfig')" 1 "work resumes when the flag is gone"
+}
+
+test_drain_flag_removes_an_idle_pod_but_not_a_busy_one() {
+  setup_ctl
+  export GHR_DRAIN_FLAG="$T/drain"
+  local now; now=$(date +%s)
+  repos_fx "$(repo_json ok true private false)"; none_runners_for ok
+  fx GET '/repos/octo/ok/actions/runs?status=queued&per_page=50&page=1' 200 '{"workflow_runs":[]}'
+  fx GET '/repos/octo/ok/actions/runs?status=in_progress&per_page=50&page=1' 200 '{"workflow_runs":[]}'
+  # an idle pod past the drain grace but well under GH_IDLE_TIMEOUT: kept without the flag, removed with it
+  echo "ghr-$((now - 200))-aaaaaa-runner|running|runner|$((now - 200))-aaaaaa|octo/ok|600|$((now - 200))" > "$T/log/ps.txt"
+  fx GET /repos/octo/ok/actions/runners/600 200 '{"id":600,"busy":false}'
+  fx DELETE /repos/octo/ok/actions/runners/600 204 ''
+  ctl_once; assert_eq "$RC" 0
+  assert_fail "an idle pod stays without the flag" grep -q '^kill' "$T/log/docker.log"
+  : > "$GHR_DRAIN_FLAG"
+  ctl_once; assert_eq "$RC" 0
+  grep -q "event=pod_killed.*reason=drain" "$T/out" || { cat "$T/out" >&2; return 1; }
+  grep -q "^kill ghr-$((now - 200))-aaaaaa-runner" "$T/log/docker.log" || return 1
+  # a busy pod keeps running whatever the flag says
+  : > "$T/log/docker.log"
+  echo "ghr-$((now - 200))-bbbbbb-runner|running|runner|$((now - 200))-bbbbbb|octo/ok|601|$((now - 200))" > "$T/log/ps.txt"
+  fx GET /repos/octo/ok/actions/runners/601 200 '{"id":601,"busy":true}'
+  ctl_once; assert_eq "$RC" 0
+  assert_fail "a busy pod is never killed by the drain" grep -q '^kill' "$T/log/docker.log"
+}
+
+test_drain_flag_keeps_a_young_pod_that_is_not_busy_yet() {
+  setup_ctl
+  export GHR_DRAIN_FLAG="$T/drain"
+  local now; now=$(date +%s)
+  repos_fx "$(repo_json ok true private false)"; none_runners_for ok
+  fx GET '/repos/octo/ok/actions/runs?status=queued&per_page=50&page=1' 200 '{"workflow_runs":[]}'
+  fx GET '/repos/octo/ok/actions/runs?status=in_progress&per_page=50&page=1' 200 '{"workflow_runs":[]}'
+  # started for a queued job 20 s ago; GitHub still says "not busy" because the assignment lags: the drain must not kill it
+  echo "ghr-$((now - 20))-aaaaaa-runner|running|runner|$((now - 20))-aaaaaa|octo/ok|600|$((now - 20))" > "$T/log/ps.txt"
+  fx GET /repos/octo/ok/actions/runners/600 200 '{"id":600,"busy":false}'
+  fx DELETE /repos/octo/ok/actions/runners/600 204 ''
+  : > "$GHR_DRAIN_FLAG"
+  ctl_once; assert_eq "$RC" 0
+  assert_fail "a pod younger than the drain grace is not killed" grep -q '^kill' "$T/log/docker.log"
+  assert_fail "no drain kill is logged" grep -q "event=pod_killed.*reason=drain" "$T/out"
+}
+
 test_busy_pod_is_not_killed_even_when_old() {
   setup_ctl
   local now; now=$(date +%s)

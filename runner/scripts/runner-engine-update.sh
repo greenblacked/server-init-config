@@ -101,10 +101,16 @@ cleanup_services() {
 # is stale and is cleared without touching the isolation rules under live jobs; running without isolation is a loud failure.
 recover_held() {
   [[ -e "$HELD_FILE" ]] || return 0
-  local reason jobs running=1
+  local reason jobs running=1 ctl_marked=0 ctl_wanted=0
   reason=$(sed -n 's/^reason=//p' "$HELD_FILE" 2>/dev/null | head -1)
+  # The controller is also this run's to start, best effort, when it is enabled but down although this run did not stop it (the
+  # night reboot drain stops it and leaves it to the holder of the marker): the marker alone does not say so. Only a marker that
+  # lists it makes its being down count as held: a controller that is down for its own reason must not keep the hold, or send the
+  # recovery through the isolation rebuild under live jobs.
+  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then ctl_marked=1; fi
+  if (( ctl_marked )) || systemctl is-enabled --quiet github-runner-ctl 2>/dev/null; then ctl_wanted=1; fi
   systemctl is-active --quiet gitlab-runner || running=0
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
+  if (( ctl_marked )) && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
   if (( running )); then
     if [[ "$DRY_RUN" == 1 ]]; then
       note "DRY-RUN held marker is stale: the CI services are already running"
@@ -112,6 +118,7 @@ recover_held() {
     fi
     if systemctl is-active --quiet ci-job-isolation.service; then
       rm -f "$HELD_FILE"
+      if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then systemctl start --no-block github-runner-ctl >/dev/null 2>&1 || true; fi
       note "OK held marker cleared: services already running (${reason:-unknown})"
       return 0
     fi
@@ -136,15 +143,18 @@ recover_held() {
     return 1
   fi
   systemctl start gitlab-runner || true
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then systemctl start github-runner-ctl || true; fi
+  if (( ctl_wanted )); then systemctl start github-runner-ctl || true; fi
   sleep 5
   if ! systemctl is-active --quiet gitlab-runner; then
     note "FAIL CI services still held: gitlab-runner did not start"
     return 1
   fi
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then
-    note "FAIL CI services still held: github-runner-ctl did not start"
-    return 1
+  if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then
+    if (( ctl_marked )); then
+      note "FAIL CI services still held: github-runner-ctl did not start"
+      return 1
+    fi
+    note "WARN github-runner-ctl did not start; check systemctl status github-runner-ctl"
   fi
   rm -f "$HELD_FILE"
   note "OK held CI services restored (${reason:-unknown})"
