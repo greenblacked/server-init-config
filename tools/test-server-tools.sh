@@ -151,7 +151,7 @@ rm -f "$T/bin/df" "$T/pct" "$T/pct-after"
 # ---------------------------------------------------------------- update
 section "update"
 UPD="$S/server-update.sh"
-export SERVER_UPDATE_STATE="$T/ustate" SERVER_UNIT_DIR="$T/units"; mkdir -p "$SERVER_UNIT_DIR"   # hermetic: never read the real h2ci units
+export SERVER_UPDATE_STATE="$T/ustate" SERVER_UNIT_DIR="$T/h2ci-unitdir"; mkdir -p "$SERVER_UNIT_DIR"   # hermetic: never read the real h2ci units
 printf '' > "$T/conf"
 cat > "$T/bin/dnf" <<DNF
 #!/usr/bin/env bash
@@ -252,6 +252,7 @@ bash "$UPD" --check --reboot >/dev/null 2>&1; rc=$?
 check "--check with --reboot rejected (exit 2)" '[[ $rc -eq 2 ]]'
 touch "$T/nocache"; reset_calls; out=$(bash "$UPD" --check 2>&1)
 check "needs-restarting retried without -C when -C is unsupported" 'calls dnf | grep -q "needs-restarting -r" && grep -q "reboot needed: yes" <<<"$out"'
+rm -rf "$SERVER_UNIT_DIR"
 unset SERVER_UPDATE_STATE SERVER_UNIT_DIR SERVER_INIT_CONF SERVER_SBIN SERVER_CLEANUP_STATE
 rm -f "$T/bin/dnf" "$T/bin/rpm" "$T/sbin"/*
 
