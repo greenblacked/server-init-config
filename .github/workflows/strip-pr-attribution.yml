@@ -29,11 +29,13 @@ jobs:
   strip:
     name: Strip attribution from the PR body
     # The guard applies to pull_request events only: a fork's token is read-only and Dependabot
-    # bodies carry no such footer. A manual run is already limited to people with write access.
+    # bodies carry no such footer. It checks the pull request's author, not the actor, because a
+    # person who updates a Dependabot branch or edits its body becomes the actor. A manual run is
+    # already limited to people with write access.
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]')
+      github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -67,15 +69,28 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as fh:
               src = fh.read() or ""
           lines = src.split("\n")
-          kept = [line for line in lines if not any(r.search(line) for r in bad)]
+          kept = []
+          cuts = []  # len(kept) at each removed line: where a footer or co-author line used to be
+          for line in lines:
+              if any(r.search(line) for r in bad):
+                  cuts.append(len(kept))
+              else:
+                  kept.append(line)
           if len(kept) == len(lines):
               print("No attribution lines; nothing to change.")
               sys.exit(0)
+          # Drop a trailing "---" only when a removed line followed it (its own footer separator),
+          # so a legitimate final rule or setext underline survives.
+          while True:
+              while kept and not kept[-1].strip():
+                  kept.pop()
+              if kept and re.fullmatch(r"\s*-{3,}[ \t]*", kept[-1]) and any(c >= len(kept) for c in cuts):
+                  kept.pop()
+              else:
+                  break
           out = "\n".join(kept)
-          # Drop the separators the removed lines leave behind at the start and the end,
-          # including a bare trailing "---".
-          out = re.sub(r"\A(\s*-{3,}[ \t]*\n)+", "", out.lstrip("\n"))
-          out = re.sub(r"(\n\s*-{3,}[ \t]*)+\s*\Z", "", out.rstrip())
+          # Drop the separators the removed lines leave behind at the start (CRLF bodies included).
+          out = re.sub(r"\A(\s*-{3,}[ \t]*\r?\n)+", "", out.lstrip("\n"))
           out = re.sub(r"\A\s*-{3,}[ \t]*\Z", "", out)
           out = out.rstrip() + "\n" if out.strip() else ""
           with open(sys.argv[2], "w", encoding="utf-8") as fh:
