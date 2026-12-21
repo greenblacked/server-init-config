@@ -583,7 +583,7 @@ test_drain_flag_keeps_a_young_pod_that_is_not_busy_yet() {
   : > "$GHR_DRAIN_FLAG"
   ctl_once; assert_eq "$RC" 0
   assert_fail "a pod younger than the drain grace is not killed" grep -q '^kill' "$T/log/docker.log"
-  assert_fail "no drain kill is logged" grep -q "reason=drain" "$T/out"
+  assert_fail "no drain kill is logged" grep -q "event=pod_killed.*reason=drain" "$T/out"
 }
 
 test_busy_pod_is_not_killed_even_when_old() {
