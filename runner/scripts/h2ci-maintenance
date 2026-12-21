@@ -3,7 +3,7 @@
 
 Modes: update (OS packages, never reboots), preview, daily and test (update, freshness and the Telegram report),
 reboot (night window: drain CI, then reboot when an update requires it), boot-report (after an automatic reboot) and
-reboot-plan (read-only status line).
+reboot-plan (read-only status line) and reboot-setting (the auto_reboot field only, no dnf).
 """
 
 from datetime import datetime
@@ -30,6 +30,7 @@ DELIVERY_RECEIPT = DAILY_REPORT.with_name("delivery.json")
 FRESH_REPORT = Path("/var/lib/server-freshness/report.json")
 HISTORY = Path("/var/lib/dnf/history.sqlite")
 LOCKS = ("/run/runner-engine-update.lock", "/run/server-update.lock")
+CLEANUP_LOCK = "/run/runner-weekly-cleanup.lock"        # taken by runner-weekly-cleanup.sh (also when runner-disk-guard runs it)
 DNF = ("/usr/bin/dnf", "--refresh", "--setopt=gpgcheck=1", "--setopt=*.gpgcheck=1",
        "--setopt=*.skip_if_unavailable=False", "--setopt=history_record=True",
        "--exclude=docker-ce*,containerd.io,docker-buildx-plugin,docker-compose-plugin,gitlab-runner*")
@@ -69,7 +70,7 @@ CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 BOOT_ID_VALUE = re.compile(r"[A-Za-z0-9-]{1,64}")
 OUTCOMES = frozenset({"rebooting", "rebooted", "kernel-mismatch", "skipped-jobs", "skipped-docker", "skipped-busy",
-                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "not-rebooted", "not-needed", "unknown", "paused",
+                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "skipped-runner-stopping", "not-rebooted", "not-needed", "unknown", "paused",
                       "disabled", "failed"})
 CHILD_ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}
 sleep = time.sleep          # module-level names so that tests can replace them
@@ -108,7 +109,10 @@ def write_health_state(result):
 
 
 def last_update_ok():
-    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise."""
+    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise.
+
+    update() leaves the file alone when the run was "busy" (no DNF ran), so a lock clash cannot hide an earlier "applied".
+    """
     try:
         fields = dict(word.split("=", 1) for word in HEALTH_STATE.read_text().split() if "=" in word)
     except (OSError, ValueError):
@@ -212,7 +216,8 @@ def update():
             return int(result["update"] not in CLEAN_UPDATES)
     finally:
         result["finished_ns"] = time.monotonic_ns()
-        write_health_state(result)
+        if result["update"] != "busy":
+            write_health_state(result)      # a run that never reached DNF keeps the earlier outcome (it gates the night reboot)
         write_json(UPDATE_RESULT, result)
         log(f"update={result['update']} packages={len(result['packages'])} reboot={result['reboot']}")
 
@@ -289,6 +294,16 @@ def capture(*args, timeout=30):
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+def system_stopping():
+    """True while the host shuts down: `systemctl is-system-running` prints "stopping" (and exits non-zero)."""
+    try:
+        done = subprocess.run((*SYSTEMCTL_BASE, "is-system-running"), capture_output=True, text=True, timeout=5,
+                              stdin=subprocess.DEVNULL, env=CHILD_ENV, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.stdout.strip() == "stopping"
 
 
 def auto_reboot_setting(path=None, uid=0):
@@ -432,11 +447,13 @@ def restore(touched):
             log("could not restore a runner step; check gitlab-runner and github-runner-ctl")
 
 
-def drain(touched):
+def drain(touched, stack):
     """Stop taking CI jobs and wait for the running ones:
-    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted", counts).
+    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted" | "runner-stopping", counts).
 
     `touched` records what was changed, so that restore() can undo exactly that. Running jobs are never killed.
+    The lock of the weekly cleanup is entered into `stack` and stays held after a "drained" return, so that no cleanup
+    can start before the reboot is requested; the caller closes `stack`.
     """
     counts = ci_job_counts()
     if counts is None:
@@ -460,8 +477,17 @@ def drain(touched):
         if monotonic() >= deadline:
             if counts is None:
                 return "docker", counts
-            return ("jobs" if counts != (0, 0) or unit_state(CLEANUP_UNIT) in IDLE_STATES else "cleanup"), counts
+            if counts != (0, 0):
+                return "jobs", counts
+            if unit_state(CLEANUP_UNIT) not in IDLE_STATES:
+                return "cleanup", counts
+            return "runner-stopping", counts       # no job container, but gitlab-runner has not stopped yet
         sleep(DRAIN_POLL)
+    cleanup_lock = stack.enter_context(open(CLEANUP_LOCK, "a"))
+    try:
+        fcntl.flock(cleanup_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)        # held through the reboot request
+    except BlockingIOError:
+        return "cleanup", counts        # a cleanup started after the unit check (or runner-disk-guard runs it)
     if github_running:
         touched["ctl"] = True
         run(*SYSTEMCTL_BASE, "stop", GITHUB_UNIT)
@@ -492,11 +518,29 @@ def skip(state, reason, counts=None):
 
 def reboot_window():
     """03:30 run: reboot when the update requires it, after draining CI. Returns 0 also for a skipped night."""
-    reboot_requested = []
-    # Unwind through the finally below so that restore() runs; once the reboot is requested, the SIGTERM of the shutdown is not a failure.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0 if reboot_requested else 143))
+    shutting_down = []
+    # Unwind through the finally below so that restore() runs. Only the SIGTERM of the host's own shutdown is no failure
+    # and leaves the runners alone; any other SIGTERM (an operator stopping the unit, the unit timeout) restores them.
+    def on_sigterm(*_):
+        if system_stopping():
+            shutting_down.append(True)
+            sys.exit(0)
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     now = int(time.time())
     state = load_reboot_state()
+    pending = state.get("pending") if state else None
+    # Recovery of an earlier night comes first and does not depend on the setting: turning the feature off must never
+    # leave the runners stopped.
+    if pending and pending["boot_id"] == boot_id() and now - pending["time"] >= NOT_REBOOTED_AFTER:
+        record(state, "not-rebooted", pending=None)
+        # The drain of that night stopped them. A held engine update owns both services: it starts them only after its
+        # own gate (isolation rebuilt, Docker answering, no job), so under the hold only the drain flag is removed here.
+        held = ENGINE_HELD.exists()
+        restore({} if held else {"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})
+        notify_window("skipped", reason="not-rebooted-held" if held else "not-rebooted")
+        return 0
     setting = auto_reboot_setting()
     if setting != "on":
         log(f"automatic reboot is not on ({setting})")
@@ -506,15 +550,9 @@ def reboot_window():
     if state is None:
         log(f"{REBOOT_STATE} is unreadable or invalid; automatic reboot refused")
         return 1
-    pending = state.get("pending")
     if pending:
         if pending["boot_id"] == boot_id():
-            if now - pending["time"] < NOT_REBOOTED_AFTER:
-                return 0
-            record(state, "not-rebooted", pending=None)
-            restore({"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})   # the drain of that night stopped them
-            notify_window("skipped", reason="not-rebooted")
-            return 0
+            return 0        # requested less than an hour ago
         if now - pending["time"] < STALE_PENDING:
             return 0        # booted, h2ci-reboot-report.service has not processed it yet
         state["pending"] = None
@@ -548,34 +586,31 @@ def reboot_window():
                 return skip(state, "busy")
         state["last_attempt"] = now
         save_reboot_state(state)
-        rebooting = False
         touched = {}
         try:
-            result, counts = drain(touched)
+            result, counts = drain(touched, stack)      # on "drained" the cleanup lock stays held until the stack closes
             if result == "drained":
                 state["pending"] = {"boot_id": boot_id(), "expected_kernel": newest or "",
                                     "running_kernel": running_kernel(), "time": now}
                 record(state, "rebooting")
                 notify_window("rebooting", running_kernel=running_kernel(), expected_kernel=newest or "")   # best effort
-                rebooting = True        # marked before the request: a shutdown SIGTERM during the call is not a failure
-                reboot_requested.append(True)
-                if run(*SYSTEMCTL_BASE, "--no-block", "reboot") != 0:
-                    rebooting = False
-                    reboot_requested.clear()
+                try:
+                    requested = run(*SYSTEMCTL_BASE, "--no-block", "reboot") == 0
+                except OSError:
+                    requested = False
+                if not requested:
                     record(state, "failed", pending=None)
                     log("the reboot request failed")
                     return 1
                 deadline = monotonic() + REBOOT_WAIT
                 while monotonic() < deadline:       # a reboot that starts ends this unit with SIGTERM during the wait
                     sleep(DRAIN_POLL)
-                rebooting = False       # still up: the reboot job was dropped; restore() in the finally starts the runners
-                reboot_requested.clear()
-                record(state, "not-rebooted", pending=None)
+                record(state, "not-rebooted", pending=None)     # still up: the reboot job was dropped; the finally starts the runners
                 notify_window("skipped", reason="not-rebooted")
                 log("the host did not reboot after the request; runners restored")
                 return 1
         finally:
-            if not rebooting:
+            if not shutting_down:
                 restore(touched)
         return skip(state, result, counts)
 
@@ -691,6 +726,12 @@ def reboot_preview():
     return 0
 
 
+def reboot_setting_line():
+    """Cheap read-only line for `health`: only the setting, no dnf, rpm or systemctl: reboot-setting."""
+    print(f"auto_reboot={auto_reboot_setting()}")
+    return 0
+
+
 def runtime_directory_present(path, unit):
     """The result files live in the RuntimeDirectory= of a unit; outside that unit there is no such directory."""
     if path.is_dir():
@@ -722,6 +763,8 @@ def main():
         return boot_report()
     if sys.argv[1] == "reboot-plan":
         return reboot_preview()
+    if sys.argv[1] == "reboot-setting":
+        return reboot_setting_line()
     return 2
 
 

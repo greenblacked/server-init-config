@@ -19,6 +19,7 @@ EVENTS = {
     "server-freshness": "Freshness check failed. Check: journalctl -u server-freshness.service",
     "runner-engine-update": "Docker/GitLab Runner update failed; CI services may be held stopped. Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held",
     "reboot-window": "Automatic reboot window failed. Check: journalctl -u h2ci-reboot-window.service",
+    "boot-report": "The back-online report after an automatic reboot failed. The host may still be fine. Check: journalctl -u h2ci-reboot-report.service -u h2ci-telegram-notify@boot.service",
     "test": "TEST: systemd monitor alert delivery verified.",
 }
 
@@ -28,7 +29,7 @@ CREDENTIALS_FILE = Path("/etc/h2ci-monitor/telegram.credentials")
 # Repeating alerts are sent at most once per interval and event; the stamps live in /run (RuntimeDirectory= of the unit).
 STAMP_DIR = Path("/run/h2ci-telegram-notify")
 RATE_LIMIT_SECONDS = 6 * 3600
-RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window"})
+RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window", "boot-report"})
 SEND_TIMEOUT = 8
 RETRY_DELAY = 2
 RETRY_DELAY_MAX = 10
@@ -526,6 +527,8 @@ SKIP_REASONS = {
             "Nothing was stopped by force.\nGitLab Runner resumes when its running jobs finish; the GitHub runner takes jobs again now.",
     "cleanup": "runner-weekly-cleanup.service was still running after 30 min of draining. Runners restored.",
     "runner-restarted": "gitlab-runner or github-runner-ctl started again during the drain (Restart=). Runners restored.",
+    "runner-stopping": "no CI job was running, but gitlab-runner had still not stopped after 30 min of draining. Runners restored.\n"
+                       "Check: systemctl status gitlab-runner",
     "docker": "Docker does not answer, so running jobs cannot be checked. Runners restored.",
     "busy": "another maintenance run holds the lock.",
     "held": "the Docker/GitLab Runner update keeps the CI services stopped (/var/lib/runner-engine-update/held). "
@@ -574,6 +577,11 @@ def reboot_text(payload):
         if reason == "not-rebooted":
             return ("Automatic reboot was requested but the host did not reboot. Runners restored.\n"
                     "Check: journalctl -u h2ci-reboot-window.service")
+        if reason == "not-rebooted-held":
+            return ("Automatic reboot was requested but the host did not reboot. CI stays stopped until the held "
+                    "Docker/GitLab Runner update recovers (its next run starts both services once isolation, Docker "
+                    "and the job list are fine).\n"
+                    "Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held")
         if reason not in SKIP_REASONS:
             raise ValueError("invalid skip reason")
         fields = {}
@@ -600,7 +608,8 @@ def boot_text(payload):
     actions = []
     if not kernel_ok:
         actions.append(f"Kernel {expected} did not boot (running {running}): automatic reboots are paused for it until a "
-                       "manual reboot. Check: grubby --default-kernel; journalctl -b -1 -p err")
+                       "reboot the automation did not start (by hand, crash, power loss) or a newer kernel. "
+                       "Check: grubby --default-kernel; journalctl -b -1 -p err")
     if failed is None:
         actions.append("Check failed units (the list was unavailable)")
     elif failed:

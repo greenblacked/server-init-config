@@ -2178,7 +2178,7 @@ check_firewall() {
 
 check_updates() {
   section "Updates and reboot"
-  local t found="" n pending="" applies=0 conf
+  local t found="" n pending="" applies=0 conf reboot_setting
   for t in server-update.timer dnf5-automatic.timer dnf-automatic-install.timer dnf-automatic.timer apt-daily-upgrade.timer; do
     unit_exists "$t" || continue
     systemctl is-enabled --quiet "$t" 2>/dev/null || systemctl is-active --quiet "$t" 2>/dev/null || continue
@@ -2199,7 +2199,18 @@ check_updates() {
     else
       warn "h2ci daily maintenance is installed but the expected cron schedule is not active"
     fi
-    if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then
+    # The script decides what the file means (owner, mode, exactly one setting line); only without root, or without the
+    # script, health falls back to looking for the line itself and cannot see an invalid file.
+    reboot_setting=""
+    if (( EUID == 0 )) && [[ -x /usr/local/libexec/h2ci-maintenance ]]; then
+      reboot_setting=$(timeout 10 /usr/local/libexec/h2ci-maintenance reboot-setting 2>/dev/null | sed -n 's/^auto_reboot=\([a-z]*\)$/\1/p' | head -1 || true)
+    fi
+    if [[ -z "$reboot_setting" ]]; then
+      if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then reboot_setting=off; else reboot_setting=on; fi
+    fi
+    if [[ "$reboot_setting" == invalid ]]; then
+      warn "/etc/h2ci-reboot.conf is invalid: the automatic night reboot never runs (root-owned, not writable by others, exactly one line AUTO_REBOOT=0 or AUTO_REBOOT=1)"
+    elif [[ "$reboot_setting" == off ]]; then
       ok "automatic night reboot is off (/etc/h2ci-reboot.conf)"
     else
       for t in h2ci-reboot-window.timer h2ci-reboot-report.timer; do
@@ -4040,10 +4051,16 @@ cleanup_services() {
 # is stale and is cleared without touching the isolation rules under live jobs; running without isolation is a loud failure.
 recover_held() {
   [[ -e "$HELD_FILE" ]] || return 0
-  local reason jobs running=1
+  local reason jobs running=1 ctl_marked=0 ctl_wanted=0
   reason=$(sed -n 's/^reason=//p' "$HELD_FILE" 2>/dev/null | head -1)
+  # The controller is also this run's to start, best effort, when it is enabled but down although this run did not stop it (the
+  # night reboot drain stops it and leaves it to the holder of the marker): the marker alone does not say so. Only a marker that
+  # lists it makes its being down count as held: a controller that is down for its own reason must not keep the hold, or send the
+  # recovery through the isolation rebuild under live jobs.
+  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then ctl_marked=1; fi
+  if (( ctl_marked )) || systemctl is-enabled --quiet github-runner-ctl 2>/dev/null; then ctl_wanted=1; fi
   systemctl is-active --quiet gitlab-runner || running=0
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
+  if (( ctl_marked )) && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
   if (( running )); then
     if [[ "$DRY_RUN" == 1 ]]; then
       note "DRY-RUN held marker is stale: the CI services are already running"
@@ -4051,6 +4068,7 @@ recover_held() {
     fi
     if systemctl is-active --quiet ci-job-isolation.service; then
       rm -f "$HELD_FILE"
+      if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then systemctl start --no-block github-runner-ctl >/dev/null 2>&1 || true; fi
       note "OK held marker cleared: services already running (${reason:-unknown})"
       return 0
     fi
@@ -4075,15 +4093,18 @@ recover_held() {
     return 1
   fi
   systemctl start gitlab-runner || true
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then systemctl start github-runner-ctl || true; fi
+  if (( ctl_wanted )); then systemctl start github-runner-ctl || true; fi
   sleep 5
   if ! systemctl is-active --quiet gitlab-runner; then
     note "FAIL CI services still held: gitlab-runner did not start"
     return 1
   fi
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then
-    note "FAIL CI services still held: github-runner-ctl did not start"
-    return 1
+  if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then
+    if (( ctl_marked )); then
+      note "FAIL CI services still held: github-runner-ctl did not start"
+      return 1
+    fi
+    note "WARN github-runner-ctl did not start; check systemctl status github-runner-ctl"
   fi
   rm -f "$HELD_FILE"
   note "OK held CI services restored (${reason:-unknown})"
@@ -9769,15 +9790,19 @@ cat > "$R/runner/scripts/github-runner-ctl" <<'__SIC_EOF__'
 # Config: /etc/github-runner/config.env (GHR_CONFIG overrides; no secrets), key: GH_KEY_FILE (default /etc/github-runner/app.pem).
 # State: GHR_STATE_DIR (default /run/github-runner): status.json (read by health), jobs/<pod>/ (per-pod secrets, mode 0700 parent), cache/.
 # Log: one "level=... event=..." line per decision to stderr (the journal); tokens, the JIT config and the key are never logged.
-# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones; running jobs are never touched.
+# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones older than 2 minutes; running jobs are never touched.
 # Exit codes: 0 ok, 1 runtime error, 2 usage or invalid config.
 set -Eeuo pipefail
 
 CONFIG="${GHR_CONFIG:-/etc/github-runner/config.env}"
 STATE_DIR="${GHR_STATE_DIR:-/run/github-runner}"
-# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods are removed;
-# busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears with that unit.
+# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods older than
+# DRAIN_GRACE are removed; busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears
+# with that unit.
 DRAIN_FLAG="${GHR_DRAIN_FLAG:-/run/h2ci-reboot-window/github-drain}"
+# A pod is started for one queued job and GitHub's busy flag lags the assignment, so a young pod that reports "not busy" may be
+# about to take that job: the drain leaves it alone (it takes the job, which the drain waits for, or it ages out and goes).
+DRAIN_GRACE=120
 LABEL_JOB=io.server-init.github-runner       # value "job" on every container of a pod (the idle gates and health look for it)
 LABEL_ROLE=io.server-init.github-runner.role
 LABEL_POD=io.server-init.github-runner.pod
@@ -10337,8 +10362,9 @@ manage_pods() {
           kill_pod "$pod" "$repo" "$rid" idle_timeout
         elif [[ "$busy" == false ]] && ! is_served "$repo"; then
           kill_pod "$pod" "$repo" "$rid" repo_not_served
-        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]]; then
-          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts)
+        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]] && (( now - started > DRAIN_GRACE )); then
+          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts);
+          # a pod younger than DRAIN_GRACE is not removed: it was started for a job and may just have been given it
           kill_pod "$pod" "$repo" "$rid" drain
         else
           IDLE=$((IDLE + 1)); IDLE_BY_REPO[$repo]=$(( ${IDLE_BY_REPO[$repo]:-0} + 1 ))
@@ -15627,15 +15653,19 @@ cat > "$R/runner/scripts/github-runner-ctl" <<'__SIC_EOF__'
 # Config: /etc/github-runner/config.env (GHR_CONFIG overrides; no secrets), key: GH_KEY_FILE (default /etc/github-runner/app.pem).
 # State: GHR_STATE_DIR (default /run/github-runner): status.json (read by health), jobs/<pod>/ (per-pod secrets, mode 0700 parent), cache/.
 # Log: one "level=... event=..." line per decision to stderr (the journal); tokens, the JIT config and the key are never logged.
-# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones; running jobs are never touched.
+# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones older than 2 minutes; running jobs are never touched.
 # Exit codes: 0 ok, 1 runtime error, 2 usage or invalid config.
 set -Eeuo pipefail
 
 CONFIG="${GHR_CONFIG:-/etc/github-runner/config.env}"
 STATE_DIR="${GHR_STATE_DIR:-/run/github-runner}"
-# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods are removed;
-# busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears with that unit.
+# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods older than
+# DRAIN_GRACE are removed; busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears
+# with that unit.
 DRAIN_FLAG="${GHR_DRAIN_FLAG:-/run/h2ci-reboot-window/github-drain}"
+# A pod is started for one queued job and GitHub's busy flag lags the assignment, so a young pod that reports "not busy" may be
+# about to take that job: the drain leaves it alone (it takes the job, which the drain waits for, or it ages out and goes).
+DRAIN_GRACE=120
 LABEL_JOB=io.server-init.github-runner       # value "job" on every container of a pod (the idle gates and health look for it)
 LABEL_ROLE=io.server-init.github-runner.role
 LABEL_POD=io.server-init.github-runner.pod
@@ -16195,8 +16225,9 @@ manage_pods() {
           kill_pod "$pod" "$repo" "$rid" idle_timeout
         elif [[ "$busy" == false ]] && ! is_served "$repo"; then
           kill_pod "$pod" "$repo" "$rid" repo_not_served
-        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]]; then
-          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts)
+        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]] && (( now - started > DRAIN_GRACE )); then
+          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts);
+          # a pod younger than DRAIN_GRACE is not removed: it was started for a job and may just have been given it
           kill_pod "$pod" "$repo" "$rid" drain
         else
           IDLE=$((IDLE + 1)); IDLE_BY_REPO[$repo]=$(( ${IDLE_BY_REPO[$repo]:-0} + 1 ))
@@ -16666,7 +16697,7 @@ cat > "$R/runner/scripts/h2ci-maintenance" <<'__SIC_EOF__'
 
 Modes: update (OS packages, never reboots), preview, daily and test (update, freshness and the Telegram report),
 reboot (night window: drain CI, then reboot when an update requires it), boot-report (after an automatic reboot) and
-reboot-plan (read-only status line).
+reboot-plan (read-only status line) and reboot-setting (the auto_reboot field only, no dnf).
 """
 
 from datetime import datetime
@@ -16693,6 +16724,7 @@ DELIVERY_RECEIPT = DAILY_REPORT.with_name("delivery.json")
 FRESH_REPORT = Path("/var/lib/server-freshness/report.json")
 HISTORY = Path("/var/lib/dnf/history.sqlite")
 LOCKS = ("/run/runner-engine-update.lock", "/run/server-update.lock")
+CLEANUP_LOCK = "/run/runner-weekly-cleanup.lock"        # taken by runner-weekly-cleanup.sh (also when runner-disk-guard runs it)
 DNF = ("/usr/bin/dnf", "--refresh", "--setopt=gpgcheck=1", "--setopt=*.gpgcheck=1",
        "--setopt=*.skip_if_unavailable=False", "--setopt=history_record=True",
        "--exclude=docker-ce*,containerd.io,docker-buildx-plugin,docker-compose-plugin,gitlab-runner*")
@@ -16732,7 +16764,7 @@ CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 BOOT_ID_VALUE = re.compile(r"[A-Za-z0-9-]{1,64}")
 OUTCOMES = frozenset({"rebooting", "rebooted", "kernel-mismatch", "skipped-jobs", "skipped-docker", "skipped-busy",
-                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "not-rebooted", "not-needed", "unknown", "paused",
+                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "skipped-runner-stopping", "not-rebooted", "not-needed", "unknown", "paused",
                       "disabled", "failed"})
 CHILD_ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}
 sleep = time.sleep          # module-level names so that tests can replace them
@@ -16771,7 +16803,10 @@ def write_health_state(result):
 
 
 def last_update_ok():
-    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise."""
+    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise.
+
+    update() leaves the file alone when the run was "busy" (no DNF ran), so a lock clash cannot hide an earlier "applied".
+    """
     try:
         fields = dict(word.split("=", 1) for word in HEALTH_STATE.read_text().split() if "=" in word)
     except (OSError, ValueError):
@@ -16875,7 +16910,8 @@ def update():
             return int(result["update"] not in CLEAN_UPDATES)
     finally:
         result["finished_ns"] = time.monotonic_ns()
-        write_health_state(result)
+        if result["update"] != "busy":
+            write_health_state(result)      # a run that never reached DNF keeps the earlier outcome (it gates the night reboot)
         write_json(UPDATE_RESULT, result)
         log(f"update={result['update']} packages={len(result['packages'])} reboot={result['reboot']}")
 
@@ -16952,6 +16988,16 @@ def capture(*args, timeout=30):
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+def system_stopping():
+    """True while the host shuts down: `systemctl is-system-running` prints "stopping" (and exits non-zero)."""
+    try:
+        done = subprocess.run((*SYSTEMCTL_BASE, "is-system-running"), capture_output=True, text=True, timeout=5,
+                              stdin=subprocess.DEVNULL, env=CHILD_ENV, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.stdout.strip() == "stopping"
 
 
 def auto_reboot_setting(path=None, uid=0):
@@ -17095,11 +17141,13 @@ def restore(touched):
             log("could not restore a runner step; check gitlab-runner and github-runner-ctl")
 
 
-def drain(touched):
+def drain(touched, stack):
     """Stop taking CI jobs and wait for the running ones:
-    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted", counts).
+    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted" | "runner-stopping", counts).
 
     `touched` records what was changed, so that restore() can undo exactly that. Running jobs are never killed.
+    The lock of the weekly cleanup is entered into `stack` and stays held after a "drained" return, so that no cleanup
+    can start before the reboot is requested; the caller closes `stack`.
     """
     counts = ci_job_counts()
     if counts is None:
@@ -17123,8 +17171,17 @@ def drain(touched):
         if monotonic() >= deadline:
             if counts is None:
                 return "docker", counts
-            return ("jobs" if counts != (0, 0) or unit_state(CLEANUP_UNIT) in IDLE_STATES else "cleanup"), counts
+            if counts != (0, 0):
+                return "jobs", counts
+            if unit_state(CLEANUP_UNIT) not in IDLE_STATES:
+                return "cleanup", counts
+            return "runner-stopping", counts       # no job container, but gitlab-runner has not stopped yet
         sleep(DRAIN_POLL)
+    cleanup_lock = stack.enter_context(open(CLEANUP_LOCK, "a"))
+    try:
+        fcntl.flock(cleanup_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)        # held through the reboot request
+    except BlockingIOError:
+        return "cleanup", counts        # a cleanup started after the unit check (or runner-disk-guard runs it)
     if github_running:
         touched["ctl"] = True
         run(*SYSTEMCTL_BASE, "stop", GITHUB_UNIT)
@@ -17155,11 +17212,29 @@ def skip(state, reason, counts=None):
 
 def reboot_window():
     """03:30 run: reboot when the update requires it, after draining CI. Returns 0 also for a skipped night."""
-    reboot_requested = []
-    # Unwind through the finally below so that restore() runs; once the reboot is requested, the SIGTERM of the shutdown is not a failure.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0 if reboot_requested else 143))
+    shutting_down = []
+    # Unwind through the finally below so that restore() runs. Only the SIGTERM of the host's own shutdown is no failure
+    # and leaves the runners alone; any other SIGTERM (an operator stopping the unit, the unit timeout) restores them.
+    def on_sigterm(*_):
+        if system_stopping():
+            shutting_down.append(True)
+            sys.exit(0)
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     now = int(time.time())
     state = load_reboot_state()
+    pending = state.get("pending") if state else None
+    # Recovery of an earlier night comes first and does not depend on the setting: turning the feature off must never
+    # leave the runners stopped.
+    if pending and pending["boot_id"] == boot_id() and now - pending["time"] >= NOT_REBOOTED_AFTER:
+        record(state, "not-rebooted", pending=None)
+        # The drain of that night stopped them. A held engine update owns both services: it starts them only after its
+        # own gate (isolation rebuilt, Docker answering, no job), so under the hold only the drain flag is removed here.
+        held = ENGINE_HELD.exists()
+        restore({} if held else {"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})
+        notify_window("skipped", reason="not-rebooted-held" if held else "not-rebooted")
+        return 0
     setting = auto_reboot_setting()
     if setting != "on":
         log(f"automatic reboot is not on ({setting})")
@@ -17169,15 +17244,9 @@ def reboot_window():
     if state is None:
         log(f"{REBOOT_STATE} is unreadable or invalid; automatic reboot refused")
         return 1
-    pending = state.get("pending")
     if pending:
         if pending["boot_id"] == boot_id():
-            if now - pending["time"] < NOT_REBOOTED_AFTER:
-                return 0
-            record(state, "not-rebooted", pending=None)
-            restore({"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})   # the drain of that night stopped them
-            notify_window("skipped", reason="not-rebooted")
-            return 0
+            return 0        # requested less than an hour ago
         if now - pending["time"] < STALE_PENDING:
             return 0        # booted, h2ci-reboot-report.service has not processed it yet
         state["pending"] = None
@@ -17211,34 +17280,31 @@ def reboot_window():
                 return skip(state, "busy")
         state["last_attempt"] = now
         save_reboot_state(state)
-        rebooting = False
         touched = {}
         try:
-            result, counts = drain(touched)
+            result, counts = drain(touched, stack)      # on "drained" the cleanup lock stays held until the stack closes
             if result == "drained":
                 state["pending"] = {"boot_id": boot_id(), "expected_kernel": newest or "",
                                     "running_kernel": running_kernel(), "time": now}
                 record(state, "rebooting")
                 notify_window("rebooting", running_kernel=running_kernel(), expected_kernel=newest or "")   # best effort
-                rebooting = True        # marked before the request: a shutdown SIGTERM during the call is not a failure
-                reboot_requested.append(True)
-                if run(*SYSTEMCTL_BASE, "--no-block", "reboot") != 0:
-                    rebooting = False
-                    reboot_requested.clear()
+                try:
+                    requested = run(*SYSTEMCTL_BASE, "--no-block", "reboot") == 0
+                except OSError:
+                    requested = False
+                if not requested:
                     record(state, "failed", pending=None)
                     log("the reboot request failed")
                     return 1
                 deadline = monotonic() + REBOOT_WAIT
                 while monotonic() < deadline:       # a reboot that starts ends this unit with SIGTERM during the wait
                     sleep(DRAIN_POLL)
-                rebooting = False       # still up: the reboot job was dropped; restore() in the finally starts the runners
-                reboot_requested.clear()
-                record(state, "not-rebooted", pending=None)
+                record(state, "not-rebooted", pending=None)     # still up: the reboot job was dropped; the finally starts the runners
                 notify_window("skipped", reason="not-rebooted")
                 log("the host did not reboot after the request; runners restored")
                 return 1
         finally:
-            if not rebooting:
+            if not shutting_down:
                 restore(touched)
         return skip(state, result, counts)
 
@@ -17354,6 +17420,12 @@ def reboot_preview():
     return 0
 
 
+def reboot_setting_line():
+    """Cheap read-only line for `health`: only the setting, no dnf, rpm or systemctl: reboot-setting."""
+    print(f"auto_reboot={auto_reboot_setting()}")
+    return 0
+
+
 def runtime_directory_present(path, unit):
     """The result files live in the RuntimeDirectory= of a unit; outside that unit there is no such directory."""
     if path.is_dir():
@@ -17385,6 +17457,8 @@ def main():
         return boot_report()
     if sys.argv[1] == "reboot-plan":
         return reboot_preview()
+    if sys.argv[1] == "reboot-setting":
+        return reboot_setting_line()
     return 2
 
 
@@ -17416,6 +17490,7 @@ EVENTS = {
     "server-freshness": "Freshness check failed. Check: journalctl -u server-freshness.service",
     "runner-engine-update": "Docker/GitLab Runner update failed; CI services may be held stopped. Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held",
     "reboot-window": "Automatic reboot window failed. Check: journalctl -u h2ci-reboot-window.service",
+    "boot-report": "The back-online report after an automatic reboot failed. The host may still be fine. Check: journalctl -u h2ci-reboot-report.service -u h2ci-telegram-notify@boot.service",
     "test": "TEST: systemd monitor alert delivery verified.",
 }
 
@@ -17425,7 +17500,7 @@ CREDENTIALS_FILE = Path("/etc/h2ci-monitor/telegram.credentials")
 # Repeating alerts are sent at most once per interval and event; the stamps live in /run (RuntimeDirectory= of the unit).
 STAMP_DIR = Path("/run/h2ci-telegram-notify")
 RATE_LIMIT_SECONDS = 6 * 3600
-RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window"})
+RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window", "boot-report"})
 SEND_TIMEOUT = 8
 RETRY_DELAY = 2
 RETRY_DELAY_MAX = 10
@@ -17923,6 +17998,8 @@ SKIP_REASONS = {
             "Nothing was stopped by force.\nGitLab Runner resumes when its running jobs finish; the GitHub runner takes jobs again now.",
     "cleanup": "runner-weekly-cleanup.service was still running after 30 min of draining. Runners restored.",
     "runner-restarted": "gitlab-runner or github-runner-ctl started again during the drain (Restart=). Runners restored.",
+    "runner-stopping": "no CI job was running, but gitlab-runner had still not stopped after 30 min of draining. Runners restored.\n"
+                       "Check: systemctl status gitlab-runner",
     "docker": "Docker does not answer, so running jobs cannot be checked. Runners restored.",
     "busy": "another maintenance run holds the lock.",
     "held": "the Docker/GitLab Runner update keeps the CI services stopped (/var/lib/runner-engine-update/held). "
@@ -17971,6 +18048,11 @@ def reboot_text(payload):
         if reason == "not-rebooted":
             return ("Automatic reboot was requested but the host did not reboot. Runners restored.\n"
                     "Check: journalctl -u h2ci-reboot-window.service")
+        if reason == "not-rebooted-held":
+            return ("Automatic reboot was requested but the host did not reboot. CI stays stopped until the held "
+                    "Docker/GitLab Runner update recovers (its next run starts both services once isolation, Docker "
+                    "and the job list are fine).\n"
+                    "Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held")
         if reason not in SKIP_REASONS:
             raise ValueError("invalid skip reason")
         fields = {}
@@ -17997,7 +18079,8 @@ def boot_text(payload):
     actions = []
     if not kernel_ok:
         actions.append(f"Kernel {expected} did not boot (running {running}): automatic reboots are paused for it until a "
-                       "manual reboot. Check: grubby --default-kernel; journalctl -b -1 -p err")
+                       "reboot the automation did not start (by hand, crash, power loss) or a newer kernel. "
+                       "Check: grubby --default-kernel; journalctl -b -1 -p err")
     if failed is None:
         actions.append("Check failed units (the list was unavailable)")
     elif failed:
@@ -18325,10 +18408,16 @@ cleanup_services() {
 # is stale and is cleared without touching the isolation rules under live jobs; running without isolation is a loud failure.
 recover_held() {
   [[ -e "$HELD_FILE" ]] || return 0
-  local reason jobs running=1
+  local reason jobs running=1 ctl_marked=0 ctl_wanted=0
   reason=$(sed -n 's/^reason=//p' "$HELD_FILE" 2>/dev/null | head -1)
+  # The controller is also this run's to start, best effort, when it is enabled but down although this run did not stop it (the
+  # night reboot drain stops it and leaves it to the holder of the marker): the marker alone does not say so. Only a marker that
+  # lists it makes its being down count as held: a controller that is down for its own reason must not keep the hold, or send the
+  # recovery through the isolation rebuild under live jobs.
+  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then ctl_marked=1; fi
+  if (( ctl_marked )) || systemctl is-enabled --quiet github-runner-ctl 2>/dev/null; then ctl_wanted=1; fi
   systemctl is-active --quiet gitlab-runner || running=0
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
+  if (( ctl_marked )) && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
   if (( running )); then
     if [[ "$DRY_RUN" == 1 ]]; then
       note "DRY-RUN held marker is stale: the CI services are already running"
@@ -18336,6 +18425,7 @@ recover_held() {
     fi
     if systemctl is-active --quiet ci-job-isolation.service; then
       rm -f "$HELD_FILE"
+      if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then systemctl start --no-block github-runner-ctl >/dev/null 2>&1 || true; fi
       note "OK held marker cleared: services already running (${reason:-unknown})"
       return 0
     fi
@@ -18360,15 +18450,18 @@ recover_held() {
     return 1
   fi
   systemctl start gitlab-runner || true
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then systemctl start github-runner-ctl || true; fi
+  if (( ctl_wanted )); then systemctl start github-runner-ctl || true; fi
   sleep 5
   if ! systemctl is-active --quiet gitlab-runner; then
     note "FAIL CI services still held: gitlab-runner did not start"
     return 1
   fi
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then
-    note "FAIL CI services still held: github-runner-ctl did not start"
-    return 1
+  if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then
+    if (( ctl_marked )); then
+      note "FAIL CI services still held: github-runner-ctl did not start"
+      return 1
+    fi
+    note "WARN github-runner-ctl did not start; check systemctl status github-runner-ctl"
   fi
   rm -f "$HELD_FILE"
   note "OK held CI services restored (${reason:-unknown})"
@@ -18756,6 +18849,7 @@ cat > "$R/runner/systemd/h2ci-reboot-report.service" <<'__SIC_EOF__'
 Description=Report to Telegram after an automatic h2ci reboot
 Wants=network-online.target
 After=network-online.target
+OnFailure=h2ci-telegram-notify@boot-report.service
 
 [Service]
 Type=oneshot
@@ -20781,7 +20875,7 @@ check_firewall() {
 
 check_updates() {
   section "Updates and reboot"
-  local t found="" n pending="" applies=0 conf
+  local t found="" n pending="" applies=0 conf reboot_setting
   for t in server-update.timer dnf5-automatic.timer dnf-automatic-install.timer dnf-automatic.timer apt-daily-upgrade.timer; do
     unit_exists "$t" || continue
     systemctl is-enabled --quiet "$t" 2>/dev/null || systemctl is-active --quiet "$t" 2>/dev/null || continue
@@ -20802,7 +20896,18 @@ check_updates() {
     else
       warn "h2ci daily maintenance is installed but the expected cron schedule is not active"
     fi
-    if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then
+    # The script decides what the file means (owner, mode, exactly one setting line); only without root, or without the
+    # script, health falls back to looking for the line itself and cannot see an invalid file.
+    reboot_setting=""
+    if (( EUID == 0 )) && [[ -x /usr/local/libexec/h2ci-maintenance ]]; then
+      reboot_setting=$(timeout 10 /usr/local/libexec/h2ci-maintenance reboot-setting 2>/dev/null | sed -n 's/^auto_reboot=\([a-z]*\)$/\1/p' | head -1 || true)
+    fi
+    if [[ -z "$reboot_setting" ]]; then
+      if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then reboot_setting=off; else reboot_setting=on; fi
+    fi
+    if [[ "$reboot_setting" == invalid ]]; then
+      warn "/etc/h2ci-reboot.conf is invalid: the automatic night reboot never runs (root-owned, not writable by others, exactly one line AUTO_REBOOT=0 or AUTO_REBOOT=1)"
+    elif [[ "$reboot_setting" == off ]]; then
       ok "automatic night reboot is off (/etc/h2ci-reboot.conf)"
     else
       for t in h2ci-reboot-window.timer h2ci-reboot-report.timer; do
@@ -24953,15 +25058,19 @@ cat > "$R/runner/scripts/github-runner-ctl" <<'__SIC_EOF__'
 # Config: /etc/github-runner/config.env (GHR_CONFIG overrides; no secrets), key: GH_KEY_FILE (default /etc/github-runner/app.pem).
 # State: GHR_STATE_DIR (default /run/github-runner): status.json (read by health), jobs/<pod>/ (per-pod secrets, mode 0700 parent), cache/.
 # Log: one "level=... event=..." line per decision to stderr (the journal); tokens, the JIT config and the key are never logged.
-# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones; running jobs are never touched.
+# Drain: while DRAIN_FLAG exists (see below) it starts no pod and removes idle ones older than 2 minutes; running jobs are never touched.
 # Exit codes: 0 ok, 1 runtime error, 2 usage or invalid config.
 set -Eeuo pipefail
 
 CONFIG="${GHR_CONFIG:-/etc/github-runner/config.env}"
 STATE_DIR="${GHR_STATE_DIR:-/run/github-runner}"
-# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods are removed;
-# busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears with that unit.
+# While this file exists (created by h2ci-maintenance before the night reboot) no new pod is started and idle pods older than
+# DRAIN_GRACE are removed; busy pods finish. It lives in the RuntimeDirectory of h2ci-reboot-window.service, so it disappears
+# with that unit.
 DRAIN_FLAG="${GHR_DRAIN_FLAG:-/run/h2ci-reboot-window/github-drain}"
+# A pod is started for one queued job and GitHub's busy flag lags the assignment, so a young pod that reports "not busy" may be
+# about to take that job: the drain leaves it alone (it takes the job, which the drain waits for, or it ages out and goes).
+DRAIN_GRACE=120
 LABEL_JOB=io.server-init.github-runner       # value "job" on every container of a pod (the idle gates and health look for it)
 LABEL_ROLE=io.server-init.github-runner.role
 LABEL_POD=io.server-init.github-runner.pod
@@ -25521,8 +25630,9 @@ manage_pods() {
           kill_pod "$pod" "$repo" "$rid" idle_timeout
         elif [[ "$busy" == false ]] && ! is_served "$repo"; then
           kill_pod "$pod" "$repo" "$rid" repo_not_served
-        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]]; then
-          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts)
+        elif [[ "$busy" == false && -e "$DRAIN_FLAG" ]] && (( now - started > DRAIN_GRACE )); then
+          # night reboot: an idle runner would take a job that must not start now (the same race the idle_timeout kill accepts);
+          # a pod younger than DRAIN_GRACE is not removed: it was started for a job and may just have been given it
           kill_pod "$pod" "$repo" "$rid" drain
         else
           IDLE=$((IDLE + 1)); IDLE_BY_REPO[$repo]=$(( ${IDLE_BY_REPO[$repo]:-0} + 1 ))
@@ -25992,7 +26102,7 @@ cat > "$R/runner/scripts/h2ci-maintenance" <<'__SIC_EOF__'
 
 Modes: update (OS packages, never reboots), preview, daily and test (update, freshness and the Telegram report),
 reboot (night window: drain CI, then reboot when an update requires it), boot-report (after an automatic reboot) and
-reboot-plan (read-only status line).
+reboot-plan (read-only status line) and reboot-setting (the auto_reboot field only, no dnf).
 """
 
 from datetime import datetime
@@ -26019,6 +26129,7 @@ DELIVERY_RECEIPT = DAILY_REPORT.with_name("delivery.json")
 FRESH_REPORT = Path("/var/lib/server-freshness/report.json")
 HISTORY = Path("/var/lib/dnf/history.sqlite")
 LOCKS = ("/run/runner-engine-update.lock", "/run/server-update.lock")
+CLEANUP_LOCK = "/run/runner-weekly-cleanup.lock"        # taken by runner-weekly-cleanup.sh (also when runner-disk-guard runs it)
 DNF = ("/usr/bin/dnf", "--refresh", "--setopt=gpgcheck=1", "--setopt=*.gpgcheck=1",
        "--setopt=*.skip_if_unavailable=False", "--setopt=history_record=True",
        "--exclude=docker-ce*,containerd.io,docker-buildx-plugin,docker-compose-plugin,gitlab-runner*")
@@ -26058,7 +26169,7 @@ CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 BOOT_ID_VALUE = re.compile(r"[A-Za-z0-9-]{1,64}")
 OUTCOMES = frozenset({"rebooting", "rebooted", "kernel-mismatch", "skipped-jobs", "skipped-docker", "skipped-busy",
-                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "not-rebooted", "not-needed", "unknown", "paused",
+                      "skipped-held", "skipped-graceful-stop", "skipped-update", "skipped-cleanup", "skipped-runner-restarted", "skipped-runner-stopping", "not-rebooted", "not-needed", "unknown", "paused",
                       "disabled", "failed"})
 CHILD_ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}
 sleep = time.sleep          # module-level names so that tests can replace them
@@ -26097,7 +26208,10 @@ def write_health_state(result):
 
 
 def last_update_ok():
-    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise."""
+    """True when the last OS update (HEALTH_STATE, written by update()) ended applied or unchanged; no reboot otherwise.
+
+    update() leaves the file alone when the run was "busy" (no DNF ran), so a lock clash cannot hide an earlier "applied".
+    """
     try:
         fields = dict(word.split("=", 1) for word in HEALTH_STATE.read_text().split() if "=" in word)
     except (OSError, ValueError):
@@ -26201,7 +26315,8 @@ def update():
             return int(result["update"] not in CLEAN_UPDATES)
     finally:
         result["finished_ns"] = time.monotonic_ns()
-        write_health_state(result)
+        if result["update"] != "busy":
+            write_health_state(result)      # a run that never reached DNF keeps the earlier outcome (it gates the night reboot)
         write_json(UPDATE_RESULT, result)
         log(f"update={result['update']} packages={len(result['packages'])} reboot={result['reboot']}")
 
@@ -26278,6 +26393,16 @@ def capture(*args, timeout=30):
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+def system_stopping():
+    """True while the host shuts down: `systemctl is-system-running` prints "stopping" (and exits non-zero)."""
+    try:
+        done = subprocess.run((*SYSTEMCTL_BASE, "is-system-running"), capture_output=True, text=True, timeout=5,
+                              stdin=subprocess.DEVNULL, env=CHILD_ENV, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.stdout.strip() == "stopping"
 
 
 def auto_reboot_setting(path=None, uid=0):
@@ -26421,11 +26546,13 @@ def restore(touched):
             log("could not restore a runner step; check gitlab-runner and github-runner-ctl")
 
 
-def drain(touched):
+def drain(touched, stack):
     """Stop taking CI jobs and wait for the running ones:
-    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted", counts).
+    ("drained" | "jobs" | "docker" | "graceful-stop" | "cleanup" | "runner-restarted" | "runner-stopping", counts).
 
     `touched` records what was changed, so that restore() can undo exactly that. Running jobs are never killed.
+    The lock of the weekly cleanup is entered into `stack` and stays held after a "drained" return, so that no cleanup
+    can start before the reboot is requested; the caller closes `stack`.
     """
     counts = ci_job_counts()
     if counts is None:
@@ -26449,8 +26576,17 @@ def drain(touched):
         if monotonic() >= deadline:
             if counts is None:
                 return "docker", counts
-            return ("jobs" if counts != (0, 0) or unit_state(CLEANUP_UNIT) in IDLE_STATES else "cleanup"), counts
+            if counts != (0, 0):
+                return "jobs", counts
+            if unit_state(CLEANUP_UNIT) not in IDLE_STATES:
+                return "cleanup", counts
+            return "runner-stopping", counts       # no job container, but gitlab-runner has not stopped yet
         sleep(DRAIN_POLL)
+    cleanup_lock = stack.enter_context(open(CLEANUP_LOCK, "a"))
+    try:
+        fcntl.flock(cleanup_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)        # held through the reboot request
+    except BlockingIOError:
+        return "cleanup", counts        # a cleanup started after the unit check (or runner-disk-guard runs it)
     if github_running:
         touched["ctl"] = True
         run(*SYSTEMCTL_BASE, "stop", GITHUB_UNIT)
@@ -26481,11 +26617,29 @@ def skip(state, reason, counts=None):
 
 def reboot_window():
     """03:30 run: reboot when the update requires it, after draining CI. Returns 0 also for a skipped night."""
-    reboot_requested = []
-    # Unwind through the finally below so that restore() runs; once the reboot is requested, the SIGTERM of the shutdown is not a failure.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0 if reboot_requested else 143))
+    shutting_down = []
+    # Unwind through the finally below so that restore() runs. Only the SIGTERM of the host's own shutdown is no failure
+    # and leaves the runners alone; any other SIGTERM (an operator stopping the unit, the unit timeout) restores them.
+    def on_sigterm(*_):
+        if system_stopping():
+            shutting_down.append(True)
+            sys.exit(0)
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     now = int(time.time())
     state = load_reboot_state()
+    pending = state.get("pending") if state else None
+    # Recovery of an earlier night comes first and does not depend on the setting: turning the feature off must never
+    # leave the runners stopped.
+    if pending and pending["boot_id"] == boot_id() and now - pending["time"] >= NOT_REBOOTED_AFTER:
+        record(state, "not-rebooted", pending=None)
+        # The drain of that night stopped them. A held engine update owns both services: it starts them only after its
+        # own gate (isolation rebuilt, Docker answering, no job), so under the hold only the drain flag is removed here.
+        held = ENGINE_HELD.exists()
+        restore({} if held else {"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})
+        notify_window("skipped", reason="not-rebooted-held" if held else "not-rebooted")
+        return 0
     setting = auto_reboot_setting()
     if setting != "on":
         log(f"automatic reboot is not on ({setting})")
@@ -26495,15 +26649,9 @@ def reboot_window():
     if state is None:
         log(f"{REBOOT_STATE} is unreadable or invalid; automatic reboot refused")
         return 1
-    pending = state.get("pending")
     if pending:
         if pending["boot_id"] == boot_id():
-            if now - pending["time"] < NOT_REBOOTED_AFTER:
-                return 0
-            record(state, "not-rebooted", pending=None)
-            restore({"gitlab": True, "ctl": unit_state(GITHUB_UNIT) != "not installed"})   # the drain of that night stopped them
-            notify_window("skipped", reason="not-rebooted")
-            return 0
+            return 0        # requested less than an hour ago
         if now - pending["time"] < STALE_PENDING:
             return 0        # booted, h2ci-reboot-report.service has not processed it yet
         state["pending"] = None
@@ -26537,34 +26685,31 @@ def reboot_window():
                 return skip(state, "busy")
         state["last_attempt"] = now
         save_reboot_state(state)
-        rebooting = False
         touched = {}
         try:
-            result, counts = drain(touched)
+            result, counts = drain(touched, stack)      # on "drained" the cleanup lock stays held until the stack closes
             if result == "drained":
                 state["pending"] = {"boot_id": boot_id(), "expected_kernel": newest or "",
                                     "running_kernel": running_kernel(), "time": now}
                 record(state, "rebooting")
                 notify_window("rebooting", running_kernel=running_kernel(), expected_kernel=newest or "")   # best effort
-                rebooting = True        # marked before the request: a shutdown SIGTERM during the call is not a failure
-                reboot_requested.append(True)
-                if run(*SYSTEMCTL_BASE, "--no-block", "reboot") != 0:
-                    rebooting = False
-                    reboot_requested.clear()
+                try:
+                    requested = run(*SYSTEMCTL_BASE, "--no-block", "reboot") == 0
+                except OSError:
+                    requested = False
+                if not requested:
                     record(state, "failed", pending=None)
                     log("the reboot request failed")
                     return 1
                 deadline = monotonic() + REBOOT_WAIT
                 while monotonic() < deadline:       # a reboot that starts ends this unit with SIGTERM during the wait
                     sleep(DRAIN_POLL)
-                rebooting = False       # still up: the reboot job was dropped; restore() in the finally starts the runners
-                reboot_requested.clear()
-                record(state, "not-rebooted", pending=None)
+                record(state, "not-rebooted", pending=None)     # still up: the reboot job was dropped; the finally starts the runners
                 notify_window("skipped", reason="not-rebooted")
                 log("the host did not reboot after the request; runners restored")
                 return 1
         finally:
-            if not rebooting:
+            if not shutting_down:
                 restore(touched)
         return skip(state, result, counts)
 
@@ -26680,6 +26825,12 @@ def reboot_preview():
     return 0
 
 
+def reboot_setting_line():
+    """Cheap read-only line for `health`: only the setting, no dnf, rpm or systemctl: reboot-setting."""
+    print(f"auto_reboot={auto_reboot_setting()}")
+    return 0
+
+
 def runtime_directory_present(path, unit):
     """The result files live in the RuntimeDirectory= of a unit; outside that unit there is no such directory."""
     if path.is_dir():
@@ -26711,6 +26862,8 @@ def main():
         return boot_report()
     if sys.argv[1] == "reboot-plan":
         return reboot_preview()
+    if sys.argv[1] == "reboot-setting":
+        return reboot_setting_line()
     return 2
 
 
@@ -26742,6 +26895,7 @@ EVENTS = {
     "server-freshness": "Freshness check failed. Check: journalctl -u server-freshness.service",
     "runner-engine-update": "Docker/GitLab Runner update failed; CI services may be held stopped. Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held",
     "reboot-window": "Automatic reboot window failed. Check: journalctl -u h2ci-reboot-window.service",
+    "boot-report": "The back-online report after an automatic reboot failed. The host may still be fine. Check: journalctl -u h2ci-reboot-report.service -u h2ci-telegram-notify@boot.service",
     "test": "TEST: systemd monitor alert delivery verified.",
 }
 
@@ -26751,7 +26905,7 @@ CREDENTIALS_FILE = Path("/etc/h2ci-monitor/telegram.credentials")
 # Repeating alerts are sent at most once per interval and event; the stamps live in /run (RuntimeDirectory= of the unit).
 STAMP_DIR = Path("/run/h2ci-telegram-notify")
 RATE_LIMIT_SECONDS = 6 * 3600
-RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window"})
+RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window", "boot-report"})
 SEND_TIMEOUT = 8
 RETRY_DELAY = 2
 RETRY_DELAY_MAX = 10
@@ -27249,6 +27403,8 @@ SKIP_REASONS = {
             "Nothing was stopped by force.\nGitLab Runner resumes when its running jobs finish; the GitHub runner takes jobs again now.",
     "cleanup": "runner-weekly-cleanup.service was still running after 30 min of draining. Runners restored.",
     "runner-restarted": "gitlab-runner or github-runner-ctl started again during the drain (Restart=). Runners restored.",
+    "runner-stopping": "no CI job was running, but gitlab-runner had still not stopped after 30 min of draining. Runners restored.\n"
+                       "Check: systemctl status gitlab-runner",
     "docker": "Docker does not answer, so running jobs cannot be checked. Runners restored.",
     "busy": "another maintenance run holds the lock.",
     "held": "the Docker/GitLab Runner update keeps the CI services stopped (/var/lib/runner-engine-update/held). "
@@ -27297,6 +27453,11 @@ def reboot_text(payload):
         if reason == "not-rebooted":
             return ("Automatic reboot was requested but the host did not reboot. Runners restored.\n"
                     "Check: journalctl -u h2ci-reboot-window.service")
+        if reason == "not-rebooted-held":
+            return ("Automatic reboot was requested but the host did not reboot. CI stays stopped until the held "
+                    "Docker/GitLab Runner update recovers (its next run starts both services once isolation, Docker "
+                    "and the job list are fine).\n"
+                    "Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held")
         if reason not in SKIP_REASONS:
             raise ValueError("invalid skip reason")
         fields = {}
@@ -27323,7 +27484,8 @@ def boot_text(payload):
     actions = []
     if not kernel_ok:
         actions.append(f"Kernel {expected} did not boot (running {running}): automatic reboots are paused for it until a "
-                       "manual reboot. Check: grubby --default-kernel; journalctl -b -1 -p err")
+                       "reboot the automation did not start (by hand, crash, power loss) or a newer kernel. "
+                       "Check: grubby --default-kernel; journalctl -b -1 -p err")
     if failed is None:
         actions.append("Check failed units (the list was unavailable)")
     elif failed:
@@ -27651,10 +27813,16 @@ cleanup_services() {
 # is stale and is cleared without touching the isolation rules under live jobs; running without isolation is a loud failure.
 recover_held() {
   [[ -e "$HELD_FILE" ]] || return 0
-  local reason jobs running=1
+  local reason jobs running=1 ctl_marked=0 ctl_wanted=0
   reason=$(sed -n 's/^reason=//p' "$HELD_FILE" 2>/dev/null | head -1)
+  # The controller is also this run's to start, best effort, when it is enabled but down although this run did not stop it (the
+  # night reboot drain stops it and leaves it to the holder of the marker): the marker alone does not say so. Only a marker that
+  # lists it makes its being down count as held: a controller that is down for its own reason must not keep the hold, or send the
+  # recovery through the isolation rebuild under live jobs.
+  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then ctl_marked=1; fi
+  if (( ctl_marked )) || systemctl is-enabled --quiet github-runner-ctl 2>/dev/null; then ctl_wanted=1; fi
   systemctl is-active --quiet gitlab-runner || running=0
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
+  if (( ctl_marked )) && ! systemctl is-active --quiet github-runner-ctl; then running=0; fi
   if (( running )); then
     if [[ "$DRY_RUN" == 1 ]]; then
       note "DRY-RUN held marker is stale: the CI services are already running"
@@ -27662,6 +27830,7 @@ recover_held() {
     fi
     if systemctl is-active --quiet ci-job-isolation.service; then
       rm -f "$HELD_FILE"
+      if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then systemctl start --no-block github-runner-ctl >/dev/null 2>&1 || true; fi
       note "OK held marker cleared: services already running (${reason:-unknown})"
       return 0
     fi
@@ -27686,15 +27855,18 @@ recover_held() {
     return 1
   fi
   systemctl start gitlab-runner || true
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE"; then systemctl start github-runner-ctl || true; fi
+  if (( ctl_wanted )); then systemctl start github-runner-ctl || true; fi
   sleep 5
   if ! systemctl is-active --quiet gitlab-runner; then
     note "FAIL CI services still held: gitlab-runner did not start"
     return 1
   fi
-  if grep -qs '^ctl_stopped=1$' "$HELD_FILE" && ! systemctl is-active --quiet github-runner-ctl; then
-    note "FAIL CI services still held: github-runner-ctl did not start"
-    return 1
+  if (( ctl_wanted )) && ! systemctl is-active --quiet github-runner-ctl; then
+    if (( ctl_marked )); then
+      note "FAIL CI services still held: github-runner-ctl did not start"
+      return 1
+    fi
+    note "WARN github-runner-ctl did not start; check systemctl status github-runner-ctl"
   fi
   rm -f "$HELD_FILE"
   note "OK held CI services restored (${reason:-unknown})"
@@ -28082,6 +28254,7 @@ cat > "$R/runner/systemd/h2ci-reboot-report.service" <<'__SIC_EOF__'
 Description=Report to Telegram after an automatic h2ci reboot
 Wants=network-online.target
 After=network-online.target
+OnFailure=h2ci-telegram-notify@boot-report.service
 
 [Service]
 Type=oneshot
@@ -30107,7 +30280,7 @@ check_firewall() {
 
 check_updates() {
   section "Updates and reboot"
-  local t found="" n pending="" applies=0 conf
+  local t found="" n pending="" applies=0 conf reboot_setting
   for t in server-update.timer dnf5-automatic.timer dnf-automatic-install.timer dnf-automatic.timer apt-daily-upgrade.timer; do
     unit_exists "$t" || continue
     systemctl is-enabled --quiet "$t" 2>/dev/null || systemctl is-active --quiet "$t" 2>/dev/null || continue
@@ -30128,7 +30301,18 @@ check_updates() {
     else
       warn "h2ci daily maintenance is installed but the expected cron schedule is not active"
     fi
-    if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then
+    # The script decides what the file means (owner, mode, exactly one setting line); only without root, or without the
+    # script, health falls back to looking for the line itself and cannot see an invalid file.
+    reboot_setting=""
+    if (( EUID == 0 )) && [[ -x /usr/local/libexec/h2ci-maintenance ]]; then
+      reboot_setting=$(timeout 10 /usr/local/libexec/h2ci-maintenance reboot-setting 2>/dev/null | sed -n 's/^auto_reboot=\([a-z]*\)$/\1/p' | head -1 || true)
+    fi
+    if [[ -z "$reboot_setting" ]]; then
+      if grep -qsFx 'AUTO_REBOOT=0' /etc/h2ci-reboot.conf; then reboot_setting=off; else reboot_setting=on; fi
+    fi
+    if [[ "$reboot_setting" == invalid ]]; then
+      warn "/etc/h2ci-reboot.conf is invalid: the automatic night reboot never runs (root-owned, not writable by others, exactly one line AUTO_REBOOT=0 or AUTO_REBOOT=1)"
+    elif [[ "$reboot_setting" == off ]]; then
       ok "automatic night reboot is off (/etc/h2ci-reboot.conf)"
     else
       for t in h2ci-reboot-window.timer h2ci-reboot-report.timer; do
