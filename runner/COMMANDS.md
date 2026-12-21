@@ -2251,9 +2251,11 @@ check_updates() {
 
   local reboot=0 latest running
   running=$(uname -r)
-  if [[ -f /var/run/reboot-required ]]; then
+  local rr="${HEALTH_REBOOT_REQUIRED:-/var/run/reboot-required}"
+  if [[ -f "$rr" ]]; then
     reboot=1
-    pending=$(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null || true)
+    # the .pkgs file is optional (Fedora has the flag without it); a failed < reports before 2>/dev/null applies, so test it first
+    pending=""; [[ -f "$rr.pkgs" && -r "$rr.pkgs" ]] && pending=$(tr '\n' ' ' < "$rr.pkgs" 2>/dev/null || true)
     warn "reboot required after package updates${pending:+ (${pending% })}"
   fi
   if (( QUICK == 0 && LIMITED == 0 && reboot == 0 )); then
@@ -20948,9 +20950,11 @@ check_updates() {
 
   local reboot=0 latest running
   running=$(uname -r)
-  if [[ -f /var/run/reboot-required ]]; then
+  local rr="${HEALTH_REBOOT_REQUIRED:-/var/run/reboot-required}"
+  if [[ -f "$rr" ]]; then
     reboot=1
-    pending=$(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null || true)
+    # the .pkgs file is optional (Fedora has the flag without it); a failed < reports before 2>/dev/null applies, so test it first
+    pending=""; [[ -f "$rr.pkgs" && -r "$rr.pkgs" ]] && pending=$(tr '\n' ' ' < "$rr.pkgs" 2>/dev/null || true)
     warn "reboot required after package updates${pending:+ (${pending% })}"
   fi
   if (( QUICK == 0 && LIMITED == 0 && reboot == 0 )); then
@@ -30353,9 +30357,11 @@ check_updates() {
 
   local reboot=0 latest running
   running=$(uname -r)
-  if [[ -f /var/run/reboot-required ]]; then
+  local rr="${HEALTH_REBOOT_REQUIRED:-/var/run/reboot-required}"
+  if [[ -f "$rr" ]]; then
     reboot=1
-    pending=$(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null || true)
+    # the .pkgs file is optional (Fedora has the flag without it); a failed < reports before 2>/dev/null applies, so test it first
+    pending=""; [[ -f "$rr.pkgs" && -r "$rr.pkgs" ]] && pending=$(tr '\n' ' ' < "$rr.pkgs" 2>/dev/null || true)
     warn "reboot required after package updates${pending:+ (${pending% })}"
   fi
   if (( QUICK == 0 && LIMITED == 0 && reboot == 0 )); then
