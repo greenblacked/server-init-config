@@ -120,7 +120,7 @@ Drop `--dry-run` to clean for real.
 
 ## Update
 
-Updates of the OS run daily by themselves and reboot the server when one is needed, unless `AUTO_REBOOT=0` (Fedora and EL; Ubuntu, Debian and openSUSE keep the distro's timers and no automatic reboot). The reboot happens inside the update window (04:30 plus up to 30 min), and the update message is sent just before it. To bring the scripts of this repo to the server, rerun the bootstrap. Laptop, repo root:
+Updates of the OS run daily by themselves and reboot the server when one is needed, unless `AUTO_REBOOT=0` (Fedora and EL; Ubuntu, Debian and openSUSE keep the distro's timers and no automatic reboot). The reboot normally follows the 04:30 run (plus up to 30 min of jitter and the time the update takes), and the update message is sent just before it. The timer is persistent: a run missed while the server was off is caught up after the next boot and may reboot the server then, at any hour. On a GitLab Runner host (h2ci) this tool never reboots by itself; `h2ci-reboot-window` owns the automatic reboot there, and only a manual `srv update --reboot` reboots from here. To bring the scripts of this repo to the server, rerun the bootstrap. Laptop, repo root:
 
 ```bash
 server/bootstrap.sh SERVER_IP

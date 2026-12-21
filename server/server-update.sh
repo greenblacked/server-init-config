@@ -5,9 +5,10 @@ set -uo pipefail
 CONF=${SERVER_INIT_CONF:-/etc/server-init.conf}
 STATE=${SERVER_UPDATE_STATE:-/var/lib/server-update}
 SBIN=${SERVER_SBIN:-/usr/local/sbin}
-CHECK=0; SECURITY=0; REBOOT=0; SCHEDULED=0; BOOT=0; AUTO=0
+UNITDIR=${SERVER_UNIT_DIR:-/etc/systemd/system}
+CHECK=0; SECURITY=0; REBOOT=0; SCHEDULED=0; BOOT=0; AUTO=0; H2CI=0
 
-if (( $# == 0 && EUID != 0 )) && [[ -f /etc/systemd/system/h2ci-server-update.service ]]; then
+if (( $# == 0 && EUID != 0 )) && [[ -f $UNITDIR/h2ci-server-update.service ]]; then
   exec /usr/bin/systemctl --no-ask-password start h2ci-server-update.service
 fi
 if (( $# == 1 && EUID == 0 )) && [[ $1 == --h2ci-managed ]]; then
@@ -22,7 +23,8 @@ Usage: server-update [--check | --security] [--reboot] | --boot-report
   --check      only list available updates; changes nothing
   --security   only security updates
   --reboot     reboot afterwards, but only if a reboot is needed (never reboots without this option)
-  --scheduled  used by server-update.timer: also reboots when needed, unless AUTO_REBOOT=0 in /etc/server-init.conf
+  --scheduled  used by server-update.timer: also reboots when needed, unless AUTO_REBOOT=0 in
+               /etc/server-init.conf or on an h2ci host (h2ci-reboot-window reboots there)
   --boot-report  used by server-update-boot.timer after a reboot started by this tool: notifies that the server is
                back (kernel, failed units, stopped containers); does nothing without a reboot marker; always exits 0
 Logs to syslog (tag server-update). Exit: 0 ok (with --check: nothing to update), 100 --check found updates,
@@ -45,10 +47,15 @@ done
 [[ $EUID -eq 0 ]] || { echo "server-update: run as root (sudo server-update)" >&2; exit 1; }
 # shellcheck source=/dev/null
 [[ -r $CONF ]] && . "$CONF"
-# the timer reboots when needed unless AUTO_REBOOT=0; a manual run reboots only with --reboot (AUTO=1: the reboot is automatic)
-if (( SCHEDULED == 1 && REBOOT == 0 )) && [[ ${AUTO_REBOOT:-1} == 1 ]]; then REBOOT=1; AUTO=1; fi
-
 log() { echo "server-update: $*"; ! command -v logger >/dev/null 2>&1 || logger -t server-update -- "$*" || true; }
+# the timer reboots when needed unless AUTO_REBOOT=0; a manual run reboots only with --reboot (AUTO=1: the reboot is automatic)
+# an h2ci host never reboots here: h2ci-reboot-window owns the automatic reboot (drain first); a manual --reboot still works
+if (( SCHEDULED == 1 && REBOOT == 0 )) && [[ ${AUTO_REBOOT:-1} == 1 ]]; then
+  if [[ -f $UNITDIR/h2ci-server-update.service || -f $UNITDIR/h2ci-daily-maintenance.service ]]; then
+    H2CI=1
+    log "h2ci host: automatic reboot is owned by h2ci-reboot-window, not rebooting here"
+  else REBOOT=1; AUTO=1; fi
+fi
 notify_ev() { [[ -x $SBIN/server-notify ]] && "$SBIN/server-notify" "$1" "${*:2}" || true; }
 notify() { notify_ev update "$*"; }
 (( BOOT )) || command -v dnf >/dev/null 2>&1 || { log "dnf not found"; exit 1; }
@@ -158,6 +165,8 @@ elif (( NEED && REBOOT )); then
   notify "update done, rebooting now ($why)"
   log "rebooting ($why)"
   if ! systemctl reboot; then log "systemctl reboot failed"; rm -f "$STATE/reboot-pending"; exit 1; fi
+elif (( NEED && H2CI )); then
+  notify "update done, REBOOT PENDING ($why); h2ci-reboot-window reboots in the night window"
 elif (( NEED )); then
   notify "update done, REBOOT PENDING ($why); run: srv update --reboot"
 else
