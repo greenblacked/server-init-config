@@ -5,9 +5,10 @@ set -uo pipefail
 CONF=${SERVER_INIT_CONF:-/etc/server-init.conf}
 STATE=${SERVER_UPDATE_STATE:-/var/lib/server-update}
 SBIN=${SERVER_SBIN:-/usr/local/sbin}
-CHECK=0; SECURITY=0; REBOOT=0; SCHEDULED=0
+UNITDIR=${SERVER_UNIT_DIR:-/etc/systemd/system}
+CHECK=0; SECURITY=0; REBOOT=0; SCHEDULED=0; BOOT=0; AUTO=0; H2CI=0
 
-if (( $# == 0 && EUID != 0 )) && [[ -f /etc/systemd/system/h2ci-server-update.service ]]; then
+if (( $# == 0 && EUID != 0 )) && [[ -f $UNITDIR/h2ci-server-update.service ]]; then
   exec /usr/bin/systemctl --no-ask-password start h2ci-server-update.service
 fi
 if (( $# == 1 && EUID == 0 )) && [[ $1 == --h2ci-managed ]]; then
@@ -16,13 +17,16 @@ fi
 
 usage() {
   cat <<'USAGE'
-Usage: server-update [--check | --security] [--reboot]
+Usage: server-update [--check | --security] [--reboot] | --boot-report
 
   (no option)  dnf upgrade --refresh, then server-cleanup, then report reboot need and kernels
   --check      only list available updates; changes nothing
   --security   only security updates
   --reboot     reboot afterwards, but only if a reboot is needed (never reboots without this option)
-  --scheduled  used by server-update.timer: also reboots if AUTO_REBOOT=1 in /etc/server-init.conf
+  --scheduled  used by server-update.timer: also reboots when needed, unless AUTO_REBOOT=0 in
+               /etc/server-init.conf or on an h2ci host (h2ci-reboot-window reboots there)
+  --boot-report  used by server-update-boot.timer after a reboot started by this tool: notifies that the server is
+               back (kernel, failed units, stopped containers); does nothing without a reboot marker; always exits 0
 Logs to syslog (tag server-update). Exit: 0 ok (with --check: nothing to update), 100 --check found updates,
 1 failed or not root, 2 bad option.
 USAGE
@@ -33,21 +37,34 @@ for a in "$@"; do
     --security) SECURITY=1 ;;
     --reboot) REBOOT=1 ;;
     --scheduled) SCHEDULED=1 ;;
+    --boot-report) BOOT=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "server-update: unknown option: $a" >&2; usage >&2; exit 2 ;;
   esac
 done
 (( CHECK == 0 || REBOOT == 0 )) || { echo "server-update: --check and --reboot cannot be combined" >&2; exit 2; }
+(( BOOT == 0 || CHECK + SECURITY + REBOOT + SCHEDULED == 0 )) || { echo "server-update: --boot-report cannot be combined" >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "server-update: run as root (sudo server-update)" >&2; exit 1; }
 # shellcheck source=/dev/null
 [[ -r $CONF ]] && . "$CONF"
-(( SCHEDULED == 1 )) && [[ ${AUTO_REBOOT:-0} == 1 ]] && REBOOT=1
-
 log() { echo "server-update: $*"; ! command -v logger >/dev/null 2>&1 || logger -t server-update -- "$*" || true; }
-notify() { [[ -x $SBIN/server-notify ]] && "$SBIN/server-notify" update "$*" || true; }
-command -v dnf >/dev/null 2>&1 || { log "dnf not found"; exit 1; }
+# the timer reboots when needed unless AUTO_REBOOT=0; a manual run reboots only with --reboot (AUTO=1: the reboot is automatic)
+# an h2ci host never reboots here: h2ci-reboot-window owns the automatic reboot (drain first); a manual --reboot still works
+if (( SCHEDULED == 1 && REBOOT == 0 )) && [[ ${AUTO_REBOOT:-1} == 1 ]]; then
+  if [[ -f $UNITDIR/h2ci-server-update.service || -f $UNITDIR/h2ci-daily-maintenance.service ]]; then
+    H2CI=1
+    log "h2ci host: automatic reboot is owned by h2ci-reboot-window, not rebooting here"
+  else REBOOT=1; AUTO=1; fi
+fi
+notify_ev() { [[ -x $SBIN/server-notify ]] && "$SBIN/server-notify" "$1" "${*:2}" || true; }
+notify() { notify_ev update "$*"; }
+(( BOOT )) || command -v dnf >/dev/null 2>&1 || { log "dnf not found"; exit 1; }
 exec 9>/run/server-update.lock
-if command -v flock >/dev/null 2>&1 && ! flock -n 9; then log "another server-update is running, exit"; exit 0; fi
+LOCKED=1
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  # the boot report must still notify; it only skips the state refresh
+  if (( BOOT )); then LOCKED=0; else log "another server-update is running, exit"; exit 0; fi
+fi
 SEC=(); (( SECURITY == 0 )) || SEC=(--security)
 
 NEED=0 RUN_K="" NEW_K=""
@@ -66,12 +83,45 @@ reboot_check() {
 write_state() {
   local upd="" res=""
   mkdir -p "$STATE" && chmod 0755 "$STATE" || return 0
-  if (( CHECK )); then
+  if (( CHECK || BOOT )); then   # these do not upgrade: keep the time and result of the last upgrade
     upd=$(sed -nE 's/.* updated=([0-9]+).*/\1/p' "$STATE/state" 2>/dev/null); res=$(sed -nE 's/.* uresult=([a-z]+).*/\1/p' "$STATE/state" 2>/dev/null)
   else upd=$(date +%s); res=${2:-ok}; fi
   printf 'time=%s updates=%s reboot=%s running=%s newest=%s updated=%s uresult=%s\n' "$(date +%s)" "$1" "$NEED" "$RUN_K" "${NEW_K:-$RUN_K}" \
     "${upd:-0}" "${res:-none}" > "$STATE/state.tmp" && chmod 0644 "$STATE/state.tmp" && mv -f "$STATE/state.tmp" "$STATE/state"
 }
+
+# boot_report: run by server-update-boot.timer a few minutes after boot. Without the reboot-pending marker (a reboot not started
+# by server-update) it does nothing. Never fails the boot: every error is swallowed and the exit code is always 0.
+boot_report() {
+  local pend="$STATE/reboot-pending" to cur fl n names="" cn="" msg upd
+  [[ -f $pend ]] || { log "boot report: no reboot marker, nothing to do"; return 0; }
+  to=$(sed -nE 's/(^|.* )to=([^ ]+).*/\2/p' "$pend" 2>/dev/null | head -n1)
+  cur=$(uname -r)
+  reboot_check
+  fl=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')
+  n=$(grep -c . <<<"$fl")
+  (( n == 0 )) || names=" ($(head -n5 <<<"$fl" | paste -sd, -))"
+  if command -v docker >/dev/null 2>&1 && timeout 20 docker info >/dev/null 2>&1; then
+    cn=$(timeout 20 docker ps -a --filter status=exited --filter status=dead --filter status=restarting -q 2>/dev/null | wc -l)
+    cn=", containers not running: ${cn//[[:space:]]/}"
+  fi
+  if [[ -n $to && $to != "$cur" ]]; then
+    printf '%s\n' "$to" > "$STATE/reboot-blocked.tmp" && mv -f "$STATE/reboot-blocked.tmp" "$STATE/reboot-blocked"
+    msg="back online but still on kernel $cur, expected $to; automatic reboots for $to are paused until a manual: srv update --reboot"
+    msg+="; failed units: $n$names$cn"
+  else
+    rm -f "$STATE/reboot-blocked"
+    msg="back online after reboot: kernel $cur, failed units: $n$names$cn"
+  fi
+  log "boot report: $msg"
+  if (( LOCKED )); then
+    upd=$(sed -nE 's/.* updates=([0-9?]+).*/\1/p' "$STATE/state" 2>/dev/null)
+    write_state "${upd:-0}"
+  fi
+  notify_ev boot "$msg"
+  rm -f "$pend"
+}
+if (( BOOT )); then boot_report || true; exit 0; fi
 
 if (( CHECK )); then
   out=$(dnf -q check-update --refresh "${SEC[@]}" 2>&1); rc=$?
@@ -99,12 +149,26 @@ if [[ -x $SBIN/server-cleanup ]]; then SERVER_CLEANUP_QUIET=1 "$SBIN/server-clea
 reboot_check
 write_state 0 ok
 log "done: reboot needed: $( (( NEED )) && echo yes || echo no ), kernel running $RUN_K newest ${NEW_K:-$RUN_K}"
-if (( NEED && REBOOT )); then
-  notify "update done, rebooting now (kernel $RUN_K -> ${NEW_K:-$RUN_K})"
-  log "rebooting (reboot needed and requested)"
-  systemctl reboot
+if [[ -n $NEW_K && $NEW_K != "$RUN_K" ]]; then why="kernel $RUN_K -> $NEW_K"
+else why="updated core libraries or services need a reboot (needs-restarting)"; fi
+blocked=$(cat "$STATE/reboot-blocked" 2>/dev/null)
+if (( NEED && REBOOT && AUTO )) && [[ -n $blocked && $blocked == "$NEW_K" && $NEW_K != "$RUN_K" ]]; then
+  # the last reboot did not start this kernel: another automatic one would loop every day
+  log "automatic reboot skipped: still on $RUN_K after a reboot meant for $NEW_K"
+  notify "update done, automatic reboot skipped: the last reboot did not start kernel $NEW_K (still $RUN_K); check the default boot entry (grubby --default-kernel), then run: srv update --reboot"
+elif (( NEED && REBOOT )); then
+  (( AUTO )) || rm -f "$STATE/reboot-blocked"   # a manual --reboot overrides the pause
+  # marker for the report after boot (server-update-boot.timer)
+  if mkdir -p "$STATE" && printf 'time=%s from=%s to=%s auto=%s\n' "$(date +%s)" "$RUN_K" "${NEW_K:-$RUN_K}" "$AUTO" > "$STATE/reboot-pending.tmp" \
+    && chmod 0644 "$STATE/reboot-pending.tmp" && mv -f "$STATE/reboot-pending.tmp" "$STATE/reboot-pending"; then :
+  else log "warn: cannot write $STATE/reboot-pending, no report after boot"; fi
+  notify "update done, rebooting now ($why)"
+  log "rebooting ($why)"
+  if ! systemctl reboot; then log "systemctl reboot failed"; rm -f "$STATE/reboot-pending"; exit 1; fi
+elif (( NEED && H2CI )); then
+  notify "update done, REBOOT PENDING ($why); h2ci-reboot-window reboots in the night window"
 elif (( NEED )); then
-  notify "update done, REBOOT PENDING (running $RUN_K, newest ${NEW_K:-$RUN_K}); run: srv update --reboot"
+  notify "update done, REBOOT PENDING ($why); run: srv update --reboot"
 else
   notify "update done, no reboot needed"
 fi
