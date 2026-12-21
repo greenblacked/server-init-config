@@ -64,6 +64,7 @@ case "$1" in
       docker) [[ -f "$T/docker-active" ]]; exit $? ;;
       *) exit 1 ;;
     esac ;;
+  is-enabled) [[ ! -e "$T/ctl-not-installed" ]]; exit $? ;;
   stop)
     target=$2; [[ "$target" == --no-block ]] && target=$3
     case "$target" in
@@ -222,6 +223,55 @@ test_main_marker_left_before_a_reboot_is_cleared_without_touching_isolation() {
   assert_fail 'isolation rules are not rebuilt under live jobs' grep -q 'ci-job-isolation.service' <(grep -v 'is-active' "$T/events")
   assert_fail 'no service is started or stopped' grep -Eq '^systemctl (start|stop|restart) ' "$T/events"
   assert_ok 'the normal run goes on and skips because of the job' grep -q 'SKIP 1 CI job' "$T/main.out"
+}
+
+test_main_held_run_starts_an_enabled_controller_that_this_run_did_not_stop() {
+  setup_main
+  export MAIN_DOCKER_UPGRADE_RC=1
+  run_main
+  # the night reboot drain, not the updater, took the controller down: the marker says ctl_stopped=0
+  printf 'time=2026-01-01T00:00:00Z\nreason=test\nctl_stopped=0\n' > "$ENGINE_UPDATE_HELD"
+  printf 'inactive\n' > "$T/controller-state"
+  export MAIN_DOCKER_UPGRADE_RC=0 MAIN_PROBE_RC=0
+  : > "$T/events"
+  run_main
+  assert_eq "$(cat "$T/main.rc")" 0 'recovery run succeeds'
+  assert_ok 'controller is started although the marker does not list it' grep -q '^systemctl start github-runner-ctl' "$T/events"
+  assert_eq "$(cat "$T/controller-state")" active 'controller is active again'
+  assert_fail 'marker removed' test -e "$ENGINE_UPDATE_HELD"
+}
+
+test_main_marker_is_cleared_without_isolation_rebuild_when_only_the_controller_is_down() {
+  setup_main
+  export MAIN_DOCKER_UPGRADE_RC=1
+  run_main
+  # reboot: gitlab-runner and isolation are up with a job running, the enabled controller is down for its own reason
+  printf 'time=2026-01-01T00:00:00Z\nreason=test\nctl_stopped=0\n' > "$ENGINE_UPDATE_HELD"
+  printf 'active\n' > "$T/runner-state"; printf 'inactive\n' > "$T/controller-state"
+  : > "$T/isolation-active"; : > "$T/jobs-present"
+  export MAIN_DOCKER_UPGRADE_RC=0 MAIN_PROBE_RC=0
+  : > "$T/events"
+  run_main
+  assert_eq "$(cat "$T/main.rc")" 0 'a stale marker is not a failure'
+  assert_ok 'cleared with a message' grep -q 'OK held marker cleared: services already running' "$T/main.out"
+  assert_fail 'marker removed' test -e "$ENGINE_UPDATE_HELD"
+  assert_fail 'isolation rules are not rebuilt under live jobs' grep -q '^systemctl restart ci-job-isolation.service' "$T/events"
+  assert_ok 'the controller start is best effort' grep -q '^systemctl start --no-block github-runner-ctl' "$T/events"
+}
+
+test_main_held_run_leaves_a_controller_that_is_not_installed_alone() {
+  setup_main
+  export MAIN_DOCKER_UPGRADE_RC=1
+  run_main
+  : > "$T/ctl-not-installed"
+  printf 'time=2026-01-01T00:00:00Z\nreason=test\nctl_stopped=0\n' > "$ENGINE_UPDATE_HELD"
+  printf 'inactive\n' > "$T/controller-state"
+  export MAIN_DOCKER_UPGRADE_RC=0 MAIN_PROBE_RC=0
+  : > "$T/events"
+  run_main
+  assert_eq "$(cat "$T/main.rc")" 0 'recovery run succeeds without a controller'
+  assert_fail 'no controller start' grep -q '^systemctl start github-runner-ctl' "$T/events"
+  assert_fail 'marker removed' test -e "$ENGINE_UPDATE_HELD"
 }
 
 test_main_running_services_without_isolation_keep_the_hold_and_fail() {

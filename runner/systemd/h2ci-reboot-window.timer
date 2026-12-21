@@ -1,0 +1,11 @@
+[Unit]
+Description=Night window for the automatic h2ci reboot (03:30 Europe/Kyiv)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Kyiv
+AccuracySec=1min
+# A window missed while the host was off is not caught up at boot.
+Persistent=false
+
+[Install]
+WantedBy=timers.target
