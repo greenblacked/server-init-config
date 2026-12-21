@@ -89,10 +89,39 @@ for u in h2ci-reboot-window.service h2ci-reboot-window.timer h2ci-reboot-report.
   check "${u} passes systemd-analyze verify" bash -c '! systemd-analyze verify "$1" 2>&1 | grep -iE "error|unknown (section|lvalue)|bad|invalid"' _ "$u"
 done
 check "the 03:30 Europe/Kyiv calendar expression is valid" systemd-analyze calendar '*-*-* 03:30:00 Europe/Kyiv'
-check "reboot-plan prints the status line and exits 0" bash -c '/usr/local/libexec/h2ci-maintenance reboot-plan | grep -q "^auto_reboot=on reboot="'
+check "reboot-plan exits 0 and prints the status line" bash -c 'out=$(/usr/local/libexec/h2ci-maintenance reboot-plan) && grep -q "^auto_reboot=on reboot=" <<<"$out"'
+check "h2ci-reboot-report.service alerts when it fails (OnFailure=boot-report)" bash -c 'systemctl show -p OnFailure --value h2ci-reboot-report.service | grep -qw h2ci-telegram-notify@boot-report.service'
 # The boot timer fires after 5 minutes; start its service now to see the state file written (there is no pending reboot, so no message).
 run h2ci-boot-report systemctl start h2ci-reboot-report.service
 check "state.json is 644 and records this boot" bash -c '[[ "$(stat -c %a /var/lib/h2ci-reboot/state.json)" == 644 ]] && grep -q last_seen_boot /var/lib/h2ci-reboot/state.json'
+# The night window with the feature off: the real unit runs, writes the outcome and drains nothing (no Docker needed).
+printf 'AUTO_REBOOT=0\n' > /etc/h2ci-reboot.conf; chown root:root /etc/h2ci-reboot.conf; chmod 0644 /etc/h2ci-reboot.conf
+run h2ci-window-disabled systemctl start h2ci-reboot-window.service
+check "the night window with AUTO_REBOOT=0 records last_outcome=disabled" bash -c 'jq -e ".last_outcome == \"disabled\"" /var/lib/h2ci-reboot/state.json'
+check "health reports the night reboot as off" bash -c '/usr/local/bin/health -q --no-color --profile runner 2>&1 | grep -qF "automatic night reboot is off"'
+# A file that the script rejects (group-writable) is invalid for health too, not "off".
+chmod 0664 /etc/h2ci-reboot.conf
+check "reboot-setting prints only the setting" bash -c '[[ "$(/usr/local/libexec/h2ci-maintenance reboot-setting)" == auto_reboot=invalid ]]'
+check "reboot-plan reports a group-writable /etc/h2ci-reboot.conf as invalid" bash -c 'out=$(/usr/local/libexec/h2ci-maintenance reboot-plan) && grep -q "^auto_reboot=invalid " <<<"$out"'
+check "health warns about the invalid /etc/h2ci-reboot.conf" bash -c '/usr/local/bin/health -q --no-color --profile runner 2>&1 | grep -qF "/etc/h2ci-reboot.conf is invalid"'
+rm -f /etc/h2ci-reboot.conf
+# Telegram payload wiring of the two reboot messages. The report files normally live in the RuntimeDirectory of the unit that
+# writes them; they are made by hand here. There is no /etc/h2ci-monitor/telegram.credentials in this container, so nothing can
+# reach Telegram: the script must get as far as its own "not sent: ... does not exist" line and exit 1. A wrong LoadCredential=
+# path would end the unit with status 243 (CREDENTIALS) and a wrong ReadWritePaths= with 226 (NAMESPACE) before the script runs.
+notify_wiring() { # EVENT RUNTIME_DIR_NAME PAYLOAD_JSON
+  local name="$1" dir="/run/$2" payload="$3" unit="h2ci-telegram-notify@$1.service"
+  install -d -m 0755 "$dir"
+  printf '%s' "$payload" > "$dir/report.json"; chmod 0600 "$dir/report.json"
+  rm -f /etc/h2ci-monitor/telegram.credentials
+  if systemctl start "$unit" >"/tmp/runner-notify-${name}.log" 2>&1; then fail "${unit} succeeded without a credentials file"; else pass "${unit} fails without a credentials file (nothing can reach Telegram)"; fi
+  check "${unit}: LoadCredential= and ReadWritePaths= work, the script ran and exited 1 (not 243 or 226)" bash -c '[[ "$(systemctl show -p ExecMainStatus --value "$1")" == 1 ]]' _ "$unit"
+  check "${unit}: the script reported the missing credentials file" bash -c 'journalctl -u "$1" --no-pager -o cat 2>/dev/null | grep -qF "not sent: /etc/h2ci-monitor/telegram.credentials does not exist"' _ "$unit"
+  systemctl reset-failed "$unit" 2>/dev/null || true
+  rm -rf "$dir"
+}
+notify_wiring reboot h2ci-reboot-window '{"kind":"skipped","reason":"busy","run_id":"00000000000000000000000000000000"}'
+notify_wiring boot h2ci-reboot-report '{"run_id":"00000000000000000000000000000000"}'
 run h2ci-update-2 h2ci_update
 check "a second update.sh run changes nothing" grep -qx 'changed: ' /tmp/runner-h2ci-update-2.log
 check "health does not warn about the night reboot timers" bash -c '! /usr/local/bin/health -q --no-color --profile runner 2>&1 | grep -qF "not active (automatic night reboot)"'

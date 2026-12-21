@@ -2,6 +2,7 @@
 Description=Report to Telegram after an automatic h2ci reboot
 Wants=network-online.target
 After=network-online.target
+OnFailure=h2ci-telegram-notify@boot-report.service
 
 [Service]
 Type=oneshot
