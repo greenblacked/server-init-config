@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install the server maintenance tools from a repo checkout (run server-init first: it installs server-cleanup):
 #   srv, server-update, server-notify, server-disk-guard, health and its brief timer, the login summary.
-# Timers: server-update.timer (daily security updates), server-disk-guard.timer (every 30 min),
-# server-health-brief.timer (every 15 min). Safe to rerun; rerun after editing /etc/server-init.conf.
+# Timers: server-update.timer (daily security updates, reboots when needed unless AUTO_REBOOT=0), server-update-boot.timer
+# (report 3 min after boot), server-disk-guard.timer (every 30 min), server-health-brief.timer (every 15 min). Safe to rerun; rerun after editing /etc/server-init.conf.
 # These are not embedded in the Cloud config files (Hetzner's user-data limit is 32 KiB), hence a separate step.
 set -Eeuo pipefail
 
@@ -40,11 +40,17 @@ if [[ -f $CONF ]] && ! grep -q '^# Maintenance tools' "$CONF"; then
 
 # Maintenance tools (server/install-tools.sh): defaults shown; uncomment to change, then rerun install-tools.sh.
 #UPDATE_SCHEDULE="*-*-* 04:30"   # systemd OnCalendar value; "off" keeps dnf-automatic instead of server-update
-#AUTO_REBOOT=0                   # 1: the daily update reboots by itself when a reboot is needed
+#AUTO_REBOOT=1                   # 0: the daily update never reboots by itself (default 1: reboots when needed)
 #LOGIN_SUMMARY=1                 # 0: no health summary when the admin user logs in
 #DISK_CLEAN_THRESHOLD=85         # run server-cleanup when / is this percent full
 #DISK_CLEAN_COOLDOWN_H=6         # but at most once in this many hours
 CONF
+fi
+
+# Older conf files carry the previous commented default; rewrite that exact line only (an uncommented AUTO_REBOOT= is the owner's).
+# Guarded by grep: sed -i always writes a new file (it would replace a symlinked conf and touch the mtime on every rerun).
+if [[ -f $CONF ]] && grep -qxF '#AUTO_REBOOT=0                   # 1: the daily update reboots by itself when a reboot is needed' "$CONF"; then
+  sed -i 's/^#AUTO_REBOOT=0                   # 1: the daily update reboots by itself when a reboot is needed$/#AUTO_REBOOT=1                   # 0: the daily update never reboots by itself (default 1: reboots when needed)/' "$CONF"
 fi
 
 for t in server-update server-notify server-disk-guard; do install -D -m 0755 "$SRC/$t.sh" "/usr/local/sbin/$t"; done
@@ -93,6 +99,30 @@ Description=Daily server update
 OnCalendar=${UPDATE_SCHEDULE}
 RandomizedDelaySec=30m
 Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+# A timer, not ordering on multi-user.target: the report runs after the boot has settled, so failed units and containers are real.
+put /etc/systemd/system/server-update-boot.service 0644 <<'EOF'
+[Unit]
+Description=Server update: report after a reboot (kernel, failed units, containers)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/server-update --boot-report
+TimeoutStartSec=5min
+Nice=10
+EOF
+put /etc/systemd/system/server-update-boot.timer 0644 <<'EOF'
+[Unit]
+Description=Server update: report 3 minutes after boot
+
+[Timer]
+OnBootSec=3min
+AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
@@ -157,6 +187,6 @@ else
     if unit "$t"; then systemctl disable --now "$t" 2>/dev/null || true; fi
   done
 fi
-systemctl enable --now server-disk-guard.timer server-health-brief.timer
+systemctl enable --now server-disk-guard.timer server-health-brief.timer server-update-boot.timer
 systemctl start --no-block server-health-brief.service || true
 echo "installed: srv, server-update, server-notify, server-disk-guard, health, timers (srv timers). Try: srv status"

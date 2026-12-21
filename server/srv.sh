@@ -13,7 +13,7 @@ Usage: srv COMMAND [options]
   health [-q]                     full health report
   update [--check|--security|--reboot]   update packages (server-update)
   clean [--dry-run]               clean up disk space (server-cleanup)
-  logs                            last runs of update, cleanup and disk guard from the journal
+  logs                            last runs of update, boot report, cleanup and disk guard from the journal
   timers                          state and next run of the server timers
   notify-test                     send a test notification (/etc/server-init.d/notify.env)
   help                            this text
@@ -39,7 +39,7 @@ case $cmd in
   health) exec "$BIN/health" "$@" ;;
   update) exec "$SBIN/server-update" "$@" ;;
   clean) exec "$SBIN/server-cleanup" "$@" ;;
-  logs) exec journalctl --no-pager -n 40 -o short-iso -u server-update.service -u server-cleanup.service -u server-disk-guard.service ;;
+  logs) exec journalctl --no-pager -n 40 -o short-iso -u server-update.service -u server-update-boot.service -u server-cleanup.service -u server-disk-guard.service ;;
   timers)
     systemctl list-timers 'server-*' --all --no-pager
     for t in dnf-automatic.timer dnf5-automatic.timer; do
