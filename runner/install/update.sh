@@ -25,7 +25,8 @@ usage() {
 Usage: $0 [--dry-run] [--pull] [--os] [--rollback]
 
 Updates what is installed on this server to the state of this repo checkout:
-  host tools     health, cleanup, disk guard (+ prewarm if configured), their systemd units, kernel hardening and core dump settings
+  host tools     health, cleanup, disk guard (+ prewarm if configured), their systemd units, kernel hardening and core dump settings,
+                 plus h2ci maintenance (daily update, Telegram report, night reboot window) where it is installed
   monitoring     /opt/monitoring (Prometheus, Grafana, node_exporter, Caddy override if present)
                  (a new Grafana major first archives its data volume to /var/backups/monitoring, last 3 kept)
   logging        /opt/logging (Loki, Grafana Alloy)
@@ -250,6 +251,19 @@ update_host_tools() {
   local -a units=(runner-weekly-cleanup.service runner-weekly-cleanup.timer runner-disk-guard.service runner-disk-guard.timer
                   runner-engine-update.service runner-engine-update.timer ci-job-isolation.service server-freshness.service server-freshness.timer h2ci-telegram-notify@.service)
   local -a new_timers=() changed_timers=()
+  local h2ci=0
+
+  # h2ci maintenance (daily update and Telegram report, night reboot window) exists only on a host that was set up for it: its
+  # daily unit or its script is the gate. On such a host everything it consists of is synced, files that already exist included.
+  if [[ -f /etc/systemd/system/h2ci-daily-maintenance.service || -f /usr/local/libexec/h2ci-maintenance ]]; then
+    h2ci=1
+    units+=(h2ci-server-update.service h2ci-daily-maintenance.service
+            h2ci-telegram-notify@daily.service.d/20-maintenance.conf
+            h2ci-telegram-notify@reboot.service.d/20-reboot.conf h2ci-telegram-notify@boot.service.d/20-boot.conf
+            h2ci-reboot-window.service h2ci-reboot-window.timer h2ci-reboot-report.service h2ci-reboot-report.timer)
+  else
+    log "h2ci maintenance: not installed, skipping"
+  fi
 
   if [[ -f /etc/ci-prewarm.conf ]]; then
     scripts+=(ci-image-prewarm.sh)
@@ -267,6 +281,11 @@ update_host_tools() {
     fi
   done
 
+  if (( h2ci )); then
+    python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "${REPO_ROOT}/runner/scripts/h2ci-maintenance" \
+      || die "syntax error in h2ci-maintenance, nothing changed"
+  fi
+
   printf '%s\n' "$REPO_ROOT" > "${WORK}/freshness-repo"
   if sync_file "${WORK}/freshness-repo" /etc/server-freshness/repo 0644; then
     CHANGED+=("freshness/repo")
@@ -283,6 +302,19 @@ update_host_tools() {
       fi
     fi
   done
+
+  # Before the units: a new timer is started below and runs this script.
+  if (( h2ci )); then
+    if sync_file "${REPO_ROOT}/runner/scripts/h2ci-maintenance" /usr/local/libexec/h2ci-maintenance 0755; then
+      CHANGED+=("scripts/h2ci-maintenance")
+    fi
+    if sync_file "${REPO_ROOT}/runner/cron/h2ci-telegram-daily" /etc/cron.d/h2ci-telegram-daily 0644; then
+      CHANGED+=("cron/h2ci-telegram-daily")
+    fi
+    if sync_file "${REPO_ROOT}/runner/polkit/49-h2ci-maintenance.rules" /etc/polkit-1/rules.d/49-h2ci-maintenance.rules 0644; then
+      CHANGED+=("polkit/49-h2ci-maintenance.rules")
+    fi
+  fi
 
   for u in "${units[@]}"; do
     existed=0
