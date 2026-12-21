@@ -163,6 +163,10 @@ GitHub stops queuing jobs to a runner that has not updated for 30 days, and the 
 
 On the App page generate a new private key, copy it to the server and rerun the installer with it (it checks that the file is an RSA key, replaces `/etc/github-runner/app.pem`, keeps a backup of the old one and runs the self-test): `sudo GH_KEY_SRC=/home/ops/new-key.pem bash /root/server-init-config/runner/install/github-runner.sh`. After a successful self-test it restarts an active controller, clearing cached JWTs and installation tokens; running pods keep running. Then revoke the old key on the App page and delete downloaded and backup copies. List backups with `sudo find /etc/github-runner -maxdepth 1 -name 'app.pem.bak.*' -type f`; remove each listed file explicitly. Revocation is the reliable control; secure erasure is not guaranteed on SSDs or snapshotting filesystems.
 
+## Night reboot drain
+
+On an h2ci host the automatic night reboot (`runner/README.md`, "Automatic reboot on h2ci") drains CI first. For the GitHub runner it creates the flag `/run/h2ci-reboot-window/github-drain`: while it exists the controller starts no new pod and removes idle pods that are older than 2 minutes (`pod_killed ... reason=drain`; a younger pod was started for a queued job and may just have been given it, so it is left alone and removed once it is older), and busy pods keep running. Once no CI job container is left, `h2ci-maintenance` stops `github-runner-ctl` and reboots. If jobs are still running after 30 minutes, it removes the flag and keeps the controller running, so the GitHub runner takes jobs again at once and nothing is stopped by force. The flag lives in the runtime directory of `h2ci-reboot-window.service`, so it disappears with that unit even if the unit is killed. A runner that was waiting in an idle pod can still take a queued job between the busy check and the removal, the same race as with the idle timeout.
+
 ## Remove it
 
 Drain jobs first: stopping the controller alone leaves existing pods running.

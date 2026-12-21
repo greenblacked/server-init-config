@@ -1,0 +1,9 @@
+[Unit]
+Description=Report to Telegram after an automatic h2ci reboot, a few minutes after boot
+
+[Timer]
+OnBootSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -18,6 +18,8 @@ EVENTS = {
     "runner-disk-guard": "Disk guard failed. Check: journalctl -u runner-disk-guard.service",
     "server-freshness": "Freshness check failed. Check: journalctl -u server-freshness.service",
     "runner-engine-update": "Docker/GitLab Runner update failed; CI services may be held stopped. Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held",
+    "reboot-window": "Automatic reboot window failed. Check: journalctl -u h2ci-reboot-window.service",
+    "boot-report": "The back-online report after an automatic reboot failed. The host may still be fine. Check: journalctl -u h2ci-reboot-report.service -u h2ci-telegram-notify@boot.service",
     "test": "TEST: systemd monitor alert delivery verified.",
 }
 
@@ -27,7 +29,7 @@ CREDENTIALS_FILE = Path("/etc/h2ci-monitor/telegram.credentials")
 # Repeating alerts are sent at most once per interval and event; the stamps live in /run (RuntimeDirectory= of the unit).
 STAMP_DIR = Path("/run/h2ci-telegram-notify")
 RATE_LIMIT_SECONDS = 6 * 3600
-RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update"})
+RATE_LIMITED = frozenset({"disk-threshold", "runner-disk-guard", "server-freshness", "runner-engine-update", "reboot-window", "boot-report"})
 SEND_TIMEOUT = 8
 RETRY_DELAY = 2
 RETRY_DELAY_MAX = 10
@@ -502,6 +504,136 @@ def host_anomalies():
         connection.close()
 
 
+# Plans of h2ci-maintenance for a required reboot that is not simply scheduled: (daily report label, action).
+REBOOT_PLANS = {
+    "disabled": ("required — not performed (automatic reboot is off in /etc/h2ci-reboot.conf)", "Schedule the required reboot"),
+    "config-invalid": ("required — not performed (/etc/h2ci-reboot.conf is invalid)",
+                       "Fix /etc/h2ci-reboot.conf or schedule the required reboot"),
+    "timer-inactive": ("required — not performed (h2ci-reboot-window.timer is not active)",
+                       "Enable h2ci-reboot-window.timer or schedule the required reboot"),
+    "state-invalid": ("required — not performed (/var/lib/h2ci-reboot/state.json is invalid)",
+                      "Check /var/lib/h2ci-reboot/state.json"),
+    "update-failed": ("required — not performed (the last OS update did not finish cleanly)",
+                      "Check the OS update result, then schedule the required reboot"),
+}
+WINDOW_TEXT = re.compile(r"[A-Z][a-z]{2} [0-2][0-9]:[0-5][0-9] Europe/Kyiv")
+KERNEL = re.compile(r"[A-Za-z0-9._+~-]{1,100}")
+UNIT_NAME = re.compile(r"[A-Za-z0-9@._:\\-]{1,128}")
+CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+UNIT_STATES = frozenset({"active", "inactive", "failed", "activating", "deactivating", "reloading", "maintenance",
+                         "not installed", "unknown"})
+SKIP_REASONS = {
+    "jobs": "CI jobs were still running after 30 min of draining (GitLab: {gitlab_jobs}, GitHub: {github_jobs}). "
+            "Nothing was stopped by force.\nGitLab Runner resumes when its running jobs finish; the GitHub runner takes jobs again now.",
+    "cleanup": "runner-weekly-cleanup.service was still running after 30 min of draining. Runners restored.",
+    "runner-restarted": "gitlab-runner or github-runner-ctl started again during the drain (Restart=). Runners restored.",
+    "runner-stopping": "no CI job was running, but gitlab-runner had still not stopped after 30 min of draining. Runners restored.\n"
+                       "Check: systemctl status gitlab-runner",
+    "docker": "Docker does not answer, so running jobs cannot be checked. Runners restored.",
+    "busy": "another maintenance run holds the lock.",
+    "held": "the Docker/GitLab Runner update keeps the CI services stopped (/var/lib/runner-engine-update/held). "
+            "Check: tail /var/log/runner-engine-update.log",
+    "update": "the last OS update did not finish cleanly (h2ci-server-update.service); a reboot now could boot a "
+              "half-applied system. Check: journalctl -u h2ci-server-update.service",
+    "graceful-stop": "gitlab-runner would not stop gracefully (KillSignal is not SIGQUIT), so stopping it could end running jobs. "
+                     "Check: systemctl show -p KillSignal -p TimeoutStopUSec gitlab-runner",
+}
+
+
+def kernel_field(value, allow_empty=False):
+    if isinstance(value, str) and (KERNEL.fullmatch(value) or (allow_empty and value == "")):
+        return value
+    raise ValueError("invalid kernel version")
+
+
+def count_field(value):
+    if type(value) is int and 0 <= value <= 999:
+        return value
+    raise ValueError("invalid job count")
+
+
+def name_list(values, pattern):
+    """A list of validated names, or None when the source was unavailable."""
+    if values is None:
+        return None
+    if not isinstance(values, list) or len(values) > 10 or not all(isinstance(v, str) and pattern.fullmatch(v) for v in values):
+        raise ValueError("invalid name list")
+    return values
+
+
+def reboot_text(payload):
+    """Message of the night reboot window: it is rebooting, or it skipped this night."""
+    kind = payload["kind"]
+    if kind == "rebooting":
+        running = kernel_field(payload["running_kernel"])
+        expected = kernel_field(payload["expected_kernel"], allow_empty=True)
+        change = f"{running} -> {expected}" if expected and expected != running else f"{running} (no kernel change)"
+        return ("Automatic reboot: rebooting now\n"
+                "CI drained: GitLab Runner stopped, no CI job containers.\n"
+                f"Kernel: {change}\n"
+                "A back-online report follows about 5 minutes after the boot.")
+    if kind == "skipped":
+        reason = payload["reason"]
+        if reason == "not-rebooted":
+            return ("Automatic reboot was requested but the host did not reboot. Runners restored.\n"
+                    "Check: journalctl -u h2ci-reboot-window.service")
+        if reason == "not-rebooted-held":
+            return ("Automatic reboot was requested but the host did not reboot. CI stays stopped until the held "
+                    "Docker/GitLab Runner update recovers (its next run starts both services once isolation, Docker "
+                    "and the job list are fine).\n"
+                    "Check: tail /var/log/runner-engine-update.log; ls /var/lib/runner-engine-update/held")
+        if reason not in SKIP_REASONS:
+            raise ValueError("invalid skip reason")
+        fields = {}
+        if reason == "jobs":
+            fields = {key: count_field(payload[key]) for key in ("gitlab_jobs", "github_jobs")}
+        return "Automatic reboot skipped\n" + SKIP_REASONS[reason].format(**fields) + "\nNext try: next night window."
+    raise ValueError("invalid reboot message kind")
+
+
+def boot_text(payload):
+    """Message after a reboot that the automation started: kernel, failed units, runners and containers."""
+    kernel_ok = payload["kernel_ok"]
+    if type(kernel_ok) is not bool:
+        raise ValueError("invalid kernel flag")
+    running = kernel_field(payload["running_kernel"])
+    expected = kernel_field(payload["expected_kernel"], allow_empty=True)
+    failed = name_list(payload["failed_units"], UNIT_NAME)
+    containers = name_list(payload["stopped_containers"], CONTAINER)
+    services = payload["services"]
+    labels = (("gitlab_runner", "GitLab Runner"), ("docker", "Docker"), ("github_runner", "GitHub runner"),
+              ("isolation", "Job isolation"))
+    if not isinstance(services, dict) or any(services.get(key) not in UNIT_STATES for key, _ in labels):
+        raise ValueError("invalid service states")
+    actions = []
+    if not kernel_ok:
+        actions.append(f"Kernel {expected} did not boot (running {running}): automatic reboots are paused for it until a "
+                       "reboot the automation did not start (by hand, crash, power loss) or a newer kernel. "
+                       "Check: grubby --default-kernel; journalctl -b -1 -p err")
+    if failed is None:
+        actions.append("Check failed units (the list was unavailable)")
+    elif failed:
+        actions.append("Check failed units: " + ", ".join(failed))
+    for key, label in labels:
+        state = services[key]
+        if state != "active" and not (key == "github_runner" and state == "not installed"):
+            actions.append(f"Check {label} ({state})")
+    if containers is None:
+        actions.append("Check containers (Docker did not answer)")
+    elif containers:
+        actions.append("Check containers that are not running: " + ", ".join(containers))
+    header = ["Action needed:", *("- " + action for action in actions), ""] if actions else []
+    kernel_line = f"Kernel: {running} (as expected)" if kernel_ok else f"Kernel: {running} (expected {expected})"
+    if kernel_ok and not expected:
+        kernel_line = f"Kernel: {running}"
+    return "\n".join([
+        "Back online after the automatic reboot", "", *header, kernel_line,
+        "Failed units: " + ("unknown" if failed is None else ", ".join(failed) or "none"),
+        " · ".join(f"{label}: {services[key]}" for key, label in labels),
+        "Containers not running: " + ("unknown" if containers is None else ", ".join(containers) or "none"),
+    ])
+
+
 def daily_maintenance(result):
     update = result.get("update")
     packages = result.get("packages", [])
@@ -515,12 +647,26 @@ def daily_maintenance(result):
         "unverified": "outcome could not be verified",
     }.get(update, "failed or unavailable")
     reboot_label = {"required": "required — not performed", "not needed": "not needed"}.get(reboot, "unknown")
+    reboot_action = "Schedule the required reboot" if reboot == "required" else None
+    plan = result.get("reboot_plan") if reboot == "required" else None
+    window, paused = result.get("reboot_window"), result.get("paused_kernel")
+    window = window if isinstance(window, str) and WINDOW_TEXT.fullmatch(window) else None
+    paused = paused if isinstance(paused, str) and KERNEL.fullmatch(paused) else None
+    if plan == "scheduled":
+        reboot_label = "required — automatic reboot scheduled " + (window or "for the next night window") + ", after draining CI"
+        reboot_action = None
+    elif plan == "paused" and paused:
+        reboot_label = f"required — automatic reboot paused: kernel {paused} did not boot"
+        reboot_action = f"Reboot manually after checking why kernel {paused} did not boot"
+    elif plan in REBOOT_PLANS:
+        reboot_label, reboot_action = REBOOT_PLANS[plan]
     freshness_label = "refreshed" if refreshed else "failed or unavailable"
     actions = []
     if update not in {"applied", "unchanged"}:
         actions.append("Check the OS update result (h2ci-server-update.service)")
     if reboot == "required":
-        actions.append("Schedule the required reboot")
+        if reboot_action:
+            actions.append(reboot_action)
     elif reboot != "not needed":
         actions.append("Verify whether a reboot is required")
     if not refreshed:
@@ -590,8 +736,23 @@ def daily_status(result=None):
     return "\n".join([title, "", *header, *maintenance_lines, "", "Health:", *lines])
 
 
+# Events with a payload file from a root service (LoadCredential= in the unit's drop-in): report name, delivery receipt.
+PAYLOADS = {
+    "daily": ("maintenance.json", Path("/run/h2ci-daily-maintenance/delivery.json")),
+    "reboot": ("reboot.json", Path("/run/h2ci-reboot-window/delivery.json")),
+    "boot": ("boot.json", Path("/run/h2ci-reboot-report/delivery.json")),
+}
+
+
+def write_receipt(path, run_id, message_id):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps({"run_id": run_id, "message_id": message_id}))
+    os.replace(temporary, path)
+
+
 def main():
-    if len(sys.argv) != 2 or (sys.argv[1] != "daily" and sys.argv[1] not in EVENTS):
+    renderers = {"daily": daily_status, "reboot": reboot_text, "boot": boot_text}
+    if len(sys.argv) != 2 or (sys.argv[1] not in PAYLOADS and sys.argv[1] not in EVENTS):
         print("Unknown Telegram alert event", file=sys.stderr)
         return 2
     event = sys.argv[1]
@@ -602,8 +763,8 @@ def main():
             return 78
         if kind == "missing":
             log_problem(4, f"Telegram alert {event} not sent: {problem}; create it as described in runner/README.md")
-            # Alerts on a host without Telegram are not a failure; the daily report is, so that its absence is noticed.
-            return 1 if event == "daily" else 0
+            # Alerts on a host without Telegram are not a failure; the reports are, so that their absence is noticed.
+            return 1 if event in PAYLOADS else 0
         if rate_limited(event):
             print(f"Telegram alert {event} suppressed: sent less than {RATE_LIMIT_SECONDS // 3600} hours ago")
             return 0
@@ -612,13 +773,13 @@ def main():
             print("Invalid Telegram credentials format", file=sys.stderr)
             return 2
         run_id = None
-        if event == "daily":
-            report = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "maintenance.json"
-            result = json.loads(report.read_text())
-            run_id = result["run_id"]
+        if event in PAYLOADS:
+            name, receipt = PAYLOADS[event]
+            payload = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text())
+            run_id = payload["run_id"]
             if not re.fullmatch(r"[a-f0-9]{32}", run_id):
                 raise ValueError("invalid maintenance run ID")
-            text = daily_status(result)
+            text = renderers[event](payload)
         else:
             text = EVENTS[event]
         status, data = send_message(token, chat_id, "[h2ci] " + text)
@@ -632,8 +793,7 @@ def main():
             result = data["result"]
             if str(result["chat"]["id"]) == chat_id and type(result["message_id"]) is int and result["message_id"] > 0:
                 if run_id is not None:
-                    receipt = Path("/run/h2ci-daily-maintenance/delivery.json")
-                    receipt.write_text(json.dumps({"run_id": run_id, "message_id": result["message_id"]}))
+                    write_receipt(receipt, run_id, result["message_id"])
                 mark_sent(event)
                 print(f"Telegram delivered {event}; message ID {result['message_id']}")
                 return 0
