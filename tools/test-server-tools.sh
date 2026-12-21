@@ -295,7 +295,14 @@ check "server-cleanup.timer: active and last run shown" 'grep -q "server-cleanup
 check "server-update.timer together with dnf-automatic: warned" 'grep -q "server-update.timer and dnf-automatic.timer are both enabled" <<<"$out"'
 out=$(STUB_RESULT=exit-code bash "$T/health-t" -q --no-color 2>&1)
 check "failed last cleanup run: WARN with the result" 'grep -E "WARN +server-cleanup.timer active.*exit-code" <<<"$out" >/dev/null'
-rm -f "$T/bin/systemctl"
+# reboot-required without the optional .pkgs file (Fedora 44) must not print a shell error
+touch "$T/rr"
+out=$(HEALTH_REBOOT_REQUIRED="$T/rr" bash "$T/health-t" -q --no-color 2>&1)
+check "reboot-required without .pkgs: WARN, no shell error" 'grep -q "WARN .*reboot required after package updates" <<<"$out" && ! grep -q "No such file" <<<"$out"'
+printf 'linux-image\nlibc6\n' > "$T/rr.pkgs"
+out=$(HEALTH_REBOOT_REQUIRED="$T/rr" bash "$T/health-t" -q --no-color 2>&1)
+check "reboot-required with .pkgs: packages listed" 'grep -q "reboot required after package updates (linux-image libc6)" <<<"$out"'
+rm -f "$T/rr" "$T/rr.pkgs" "$T/bin/systemctl"
 
 section "health: GitHub Actions runner"
 check "jq is available (the controller status is read with it; without it health only warns)" 'command -v jq >/dev/null 2>&1'
