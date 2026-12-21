@@ -704,7 +704,7 @@ rm -f "$T/bin/docker" "$T/bin/logger" "$T/bin/sleep" "$T/bin/dnf" "$T/bin/rpm" "
 
 
 out=$("$ROOT/tests/unit/run.sh" "$ROOT/tests/container/runner-engine-update-main.test.sh" 2>&1); rc=$?
-check "runner-engine-update main flow (fully stubbed and hermetic)" '[[ $rc -eq 0 && "$out" == *"== 14 passed, 0 failed"* ]]'
+check "runner-engine-update main flow (fully stubbed and hermetic)" '[[ $rc -eq 0 && "$out" == *"== 17 passed, 0 failed"* ]]'
 
 section "server lock-root"
 LR="$ROOT/server/lock-root.sh"
