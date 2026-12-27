@@ -7261,7 +7261,7 @@ name: registry-cache
 
 services:
   registry:
-    image: registry:3.1.2
+    image: registry:3.1.5
     restart: unless-stopped
     network_mode: host
     mem_limit: 128m
@@ -7646,7 +7646,7 @@ name: monitoring
 
 services:
   prometheus:
-    image: prom/prometheus:v3.15.1
+    image: prom/prometheus:v3.17.0
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -7664,7 +7664,7 @@ services:
       - prometheus-data:/prometheus
 
   node-exporter:
-    image: prom/node-exporter:v1.12.1
+    image: prom/node-exporter:v1.13.1
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -8354,7 +8354,7 @@ name: logging
 
 services:
   loki:
-    image: grafana/loki:3.7.9
+    image: grafana/loki:3.7.11
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -8369,7 +8369,7 @@ services:
   # The journal group is added by docker-compose.override.yml, which stack_ids (common/lib.sh) writes
   # only when its gid differs from the docker gid: compose rejects a group_add list with equal items.
   alloy:
-    image: grafana/alloy:v1.21.3
+    image: grafana/alloy:v1.23.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 256m
@@ -8852,7 +8852,7 @@ name: npm-cache
 
 services:
   verdaccio:
-    image: verdaccio/verdaccio:7.0.2
+    image: verdaccio/verdaccio:7.2.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 1g
@@ -19247,7 +19247,7 @@ name: logging
 
 services:
   loki:
-    image: grafana/loki:3.7.9
+    image: grafana/loki:3.7.11
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -19262,7 +19262,7 @@ services:
   # The journal group is added by docker-compose.override.yml, which stack_ids (common/lib.sh) writes
   # only when its gid differs from the docker gid: compose rejects a group_add list with equal items.
   alloy:
-    image: grafana/alloy:v1.21.3
+    image: grafana/alloy:v1.23.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 256m
@@ -19398,7 +19398,7 @@ name: monitoring
 
 services:
   prometheus:
-    image: prom/prometheus:v3.15.1
+    image: prom/prometheus:v3.17.0
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -19416,7 +19416,7 @@ services:
       - prometheus-data:/prometheus
 
   node-exporter:
-    image: prom/node-exporter:v1.12.1
+    image: prom/node-exporter:v1.13.1
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -19680,7 +19680,7 @@ name: npm-cache
 
 services:
   verdaccio:
-    image: verdaccio/verdaccio:7.0.2
+    image: verdaccio/verdaccio:7.2.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 1g
@@ -19788,7 +19788,7 @@ name: registry-cache
 
 services:
   registry:
-    image: registry:3.1.2
+    image: registry:3.1.5
     restart: unless-stopped
     network_mode: host
     mem_limit: 128m
@@ -28654,7 +28654,7 @@ name: logging
 
 services:
   loki:
-    image: grafana/loki:3.7.9
+    image: grafana/loki:3.7.11
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -28669,7 +28669,7 @@ services:
   # The journal group is added by docker-compose.override.yml, which stack_ids (common/lib.sh) writes
   # only when its gid differs from the docker gid: compose rejects a group_add list with equal items.
   alloy:
-    image: grafana/alloy:v1.21.3
+    image: grafana/alloy:v1.23.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 256m
@@ -28805,7 +28805,7 @@ name: monitoring
 
 services:
   prometheus:
-    image: prom/prometheus:v3.15.1
+    image: prom/prometheus:v3.17.0
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -28823,7 +28823,7 @@ services:
       - prometheus-data:/prometheus
 
   node-exporter:
-    image: prom/node-exporter:v1.12.1
+    image: prom/node-exporter:v1.13.1
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -29087,7 +29087,7 @@ name: npm-cache
 
 services:
   verdaccio:
-    image: verdaccio/verdaccio:7.0.2
+    image: verdaccio/verdaccio:7.2.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 1g
@@ -29195,7 +29195,7 @@ name: registry-cache
 
 services:
   registry:
-    image: registry:3.1.2
+    image: registry:3.1.5
     restart: unless-stopped
     network_mode: host
     mem_limit: 128m

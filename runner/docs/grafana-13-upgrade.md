@@ -14,9 +14,10 @@ Changes on the host:
 | Grafana `mem_limit` | `256m` | `512m` |
 | Grafana data (`monitoring_grafana-data`, SQLite) | Grafana 12 schema | migrated forward on the first start; dashboards and folders move into Grafana 13 unified storage |
 | `/var/backups/monitoring/` | - | one new archive `grafana-12.0.0-<date>.tar.gz` |
-| npm cache (only when `/opt/npm-cache` exists) | `verdaccio/verdaccio:6.1.2` | `verdaccio/verdaccio:7.0.2`; the old storage is moved aside inside its volume, the cache refills from npmjs |
+| npm cache (only when `/opt/npm-cache` exists) | `verdaccio/verdaccio:6.1.2` | `verdaccio/verdaccio:7.2.0`; the old storage is moved aside inside its volume, the cache refills from npmjs |
+| Prometheus and node-exporter images | `v3.15.1`, `v1.12.1` | `v3.17.0`, `v1.13.1`; same data, both restart once, so the compose diff also shows these two lines |
 
-Does not change: Prometheus (`v3.15.1`) and node-exporter (`v1.12.1`) images and data, the provisioned datasource and dashboard files, `/opt/monitoring/.env` (except `MON_UID` and `MON_GID`, which are already there), the Caddy override if present, secrets, `config.toml`, the runner registration, `daemon.json`, SSH.
+Does not change: the Prometheus data, the provisioned datasource and dashboard files, `/opt/monitoring/.env` (except `MON_UID` and `MON_GID`, which are already there), the Caddy override if present, secrets, `config.toml`, the runner registration, `daemon.json`, SSH.
 
 The Grafana rows hold if the host's current checkout is `3635bc2`, the commit just before the Grafana bump (`008905a`). The Verdaccio 7 upgrade (`2b48300`) landed after the bump, so every host coming from before the bump that has `/opt/npm-cache` gets the npm-cache change in the same `update.sh` run: the old Verdaccio 6 storage is moved aside (not deleted) and the cache starts empty. Read the README section ["npm cache upgrade and rollback"](../README.md#npm-cache-upgrade-and-rollback) before the window; expect `npm-cache` in the `would update:` list of step 3.11 on such a host. A host on an older checkout than `3635bc2` gets every other difference too. The dry run in step 3.11 lists everything; read that list, do not assume.
 
@@ -24,7 +25,7 @@ Done means: `/api/health` says `13.3.0` with `database: ok`, the container is no
 
 ## 2. Risks and blast radius
 
-- Grafana is down for minutes: stopped for the archive, recreated on the new image, then busy with the first-start migration. Prometheus and node-exporter keep running and keep scraping, so no metrics are lost; only the UI is gone.
+- Grafana is down for minutes: stopped for the archive, recreated on the new image, then busy with the first-start migration. Prometheus and node-exporter restart once for their new images (a gap of seconds in the metrics) and then keep scraping; only the UI is gone for longer.
 - CI jobs are not blocked by the monitoring steps. `update.sh` does not wait for an idle runner for host tools, monitoring or logging; only the registry-cache and npm-cache restarts and `--os` are skipped while jobs run (exit code 3). A run with jobs active can therefore finish Grafana and still exit 3; rerun it when idle to finish the caches.
 - The Grafana 13 migration is one-way. After it, rollback means restoring the archive. Anything created or edited in Grafana after the archive was written is lost (dashboards, folders, users, preferences). Ask people not to edit dashboards in the window.
 - Between the end of the archive and the recreate, `monitoring-backup.sh` starts the old 12.0.0 container again. Edits made in that short gap are also not in the archive.
