@@ -7679,7 +7679,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -19431,7 +19431,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -28838,7 +28838,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
