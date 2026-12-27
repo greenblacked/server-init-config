@@ -108,7 +108,7 @@ DHT and PEX stay on so torrents can find peers. With upload disabled, peers may 
 | Part | Detail |
 |---|---|
 | Image | `ghcr.io/yourok/torrserver:MatriX.147.2@sha256:056e0cf1...` (tag and digest, never `:latest`). Change `TS_VERSION` / `TS_IMAGE_DIGEST` to update |
-| Proxy | `caddy:2.10.0@sha256:...` in public mode only |
+| Proxy | `caddy:2.11.9@sha256:...` in public mode only |
 | Container | non-root (10001), read-only root filesystem, `/tmp` as tmpfs, all capabilities dropped, `no-new-privileges`, 512 processes max, 3 GB RAM (no extra swap), 2 CPUs, log rotation (3 x 10 MB), healthcheck on `/echo` |
 | Sharing | upload disabled, UPnP/LPD/DLNA/Bonjour off |
 
