@@ -7,7 +7,7 @@ source "$(dirname "$0")/../../common/lib.sh"
 
 DOMAIN="${DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
-CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.10.0}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.9}"
 DIR=/opt/monitoring
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || -z "$DOMAIN" || -z "$ACME_EMAIL" ]]; then
