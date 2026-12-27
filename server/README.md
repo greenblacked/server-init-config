@@ -70,7 +70,7 @@ When the admin logs in, a cached summary of about 7 lines is printed: load, disk
 | Timer | When | Does |
 |---|---|---|
 | `server-cleanup.timer` | weekly | `server-cleanup` |
-| `server-update.timer` | daily 04:30 (+ up to 30 min) | `server-update --security --scheduled`: updates, cleanup, then a reboot if one is needed (`AUTO_REBOOT=0` turns that off). Replaces `dnf-automatic` (two updaters would fight over the dnf lock); `UPDATE_SCHEDULE=off` gives it back |
+| `server-update.timer` | daily 04:30 (+ up to 30 min) | `server-update --security --scheduled`: security updates, the Docker packages (`DOCKER_UPDATE=0` turns that off), cleanup, then a reboot if one is needed (`AUTO_REBOOT=0` turns that off). Replaces `dnf-automatic` (two updaters would fight over the dnf lock); `UPDATE_SCHEDULE=off` gives it back |
 | `server-update-boot.timer` | 3 min after boot | `server-update --boot-report`: sends the "back online" message, only after a reboot that `server-update` started |
 | `server-disk-guard.timer` | every 30 min | runs `server-cleanup` when `/` is at least `DISK_CLEAN_THRESHOLD` % full, at most once per `DISK_CLEAN_COOLDOWN_H` hours; notifies if still above |
 | `server-health-brief.timer` | every 15 min | writes the login summary; a full report at most every 6 hours |
@@ -79,6 +79,7 @@ When the admin logs in, a cached summary of about 7 lines is printed: load, disk
 |---|---|---|
 | `UPDATE_SCHEDULE` | `*-*-* 04:30` | `OnCalendar` of the daily update; `off` keeps `dnf-automatic` |
 | `AUTO_REBOOT` | `1` | `0`: the daily update never reboots by itself; read at each run, no reinstall needed |
+| `DOCKER_UPDATE` | `1` | `0`: the daily update leaves the Docker packages alone; read at each run |
 | `LOGIN_SUMMARY` | `1` | `0`: no summary at login |
 | `DISK_CLEAN_THRESHOLD` / `DISK_CLEAN_COOLDOWN_H` | `85` / `6` | disk guard limit in percent / hours between runs |
 
@@ -127,6 +128,8 @@ server/bootstrap.sh SERVER_IP
 ```
 
 It replaces the server copy, reruns the init (checked steps are skipped) and refreshes the tools. Settings in `/etc/server-init.conf` stay.
+
+Docker's package repository publishes no security advisories, so `dnf upgrade --security` alone never updates Docker. `server-update --security` therefore also upgrades the installed Docker packages to the newest version. The upgrade restarts Docker; running containers stay up with `"live-restore": true`, which the init writes to `/etc/docker/daemon.json` when that file does not exist. With your own `daemon.json` without that key, containers restart when Docker is upgraded. Set `DOCKER_UPDATE=0` to upgrade Docker by hand (`sudo server-update`). On a runner host `runner-engine-update` does this on Sundays instead, and with `UPDATE_SCHEDULE=off` (`dnf-automatic`) Docker is not updated at all.
 
 ### After a reboot
 
