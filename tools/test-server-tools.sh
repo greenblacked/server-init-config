@@ -185,6 +185,26 @@ check "--security passes --security to dnf upgrade" 'calls dnf | grep -q "^-y up
 check "upgrade runs server-cleanup afterwards" 'calls server-cleanup | grep -q "quiet=1"'
 check "no reboot by default" '! calls systemctl | grep -q reboot'
 check "plain update has no --security" '{ reset_calls; bash "$UPD" >/dev/null 2>&1; ! calls dnf | grep -q -- "--security"; }'
+# Docker's repo has no advisories: --security upgrades the installed Docker packages by name, in a second transaction
+stub docker '[[ ! -f "'"$T"'/dockerdown" ]]'
+stub rpm 'if [[ "$1" == -q && "$2" == docker-buildx-plugin ]]; then exit 1; fi; if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
+DK="^-y upgrade docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io docker-compose-plugin$"
+reset_calls; out=$(bash "$UPD" --security --scheduled 2>&1); rc=$?
+check "--security also upgrades the installed Docker packages by name" '[[ $rc -eq 0 ]] && calls dnf | grep -q "$DK"'
+reset_calls; bash "$UPD" >/dev/null 2>&1
+check "plain update: no separate Docker transaction" '! calls dnf | grep -q docker-ce'
+printf 'DOCKER_UPDATE=0\n' > "$T/conf"; reset_calls; out=$(bash "$UPD" --security 2>&1); rc=$?
+check "DOCKER_UPDATE=0: Docker packages skipped, exit 0" '[[ $rc -eq 0 ]] && ! calls dnf | grep -q docker-ce && grep -q "Docker packages skipped" <<<"$out"'
+printf '' > "$T/conf"
+for u in runner-engine-update.timer h2ci-server-update.service; do
+  : > "$SERVER_UNIT_DIR/$u"; reset_calls; out=$(bash "$UPD" --security 2>&1); rc=$?
+  check "runner host ($u): Docker packages left to runner-engine-update" '[[ $rc -eq 0 ]] && ! calls dnf | grep -q docker-ce && grep -q "left to runner-engine-update" <<<"$out"'
+  rm -f "$SERVER_UNIT_DIR/$u"
+done
+touch "$T/dockerdown" "$T/needreboot"; reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1; rc=$?
+check "Docker silent after the upgrade: exit 1, reported, the reboot still happens" '[[ $rc -eq 1 ]] && calls server-notify | grep -q "rebooting now.*Docker upgrade FAILED" && calls systemctl | grep -q "^reboot" && grep -q "uresult=failed" "$T/ustate/state"'
+rm -f "$T/dockerdown" "$T/needreboot" "$T/ustate/reboot-pending" "$T/bin/docker"
+stub rpm 'if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
 touch "$T/needreboot"; reset_calls
 out=$(bash "$UPD" 2>&1)
 check "reboot needed but not requested: not rebooted, reported" '! calls systemctl | grep -q "^reboot" && grep -q "reboot needed: yes" <<<"$out"'
