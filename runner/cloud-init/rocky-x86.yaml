@@ -103,7 +103,7 @@ write_files:
 
       services:
         registry:
-          image: registry:3.1.2
+          image: registry:3.1.5
           restart: unless-stopped
           network_mode: host
           mem_limit: 128m
