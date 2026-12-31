@@ -1,4 +1,4 @@
-# Runbook: Grafana 12.0.0 to 13.3.0 on a runner host
+# Runbook: Grafana 12.0.0 to 13.3.4 on a runner host
 
 For the first production upgrade of the monitoring stack with the repo's own tooling (`runner/update.sh`, `runner/install/monitoring-backup.sh`). Read it once completely before the change window. The background (why the data is archived, what `--rollback` does and does not do, the encryption key) is in [runner/README.md](../README.md#grafana-upgrade-and-rollback); this page is the order of work, the checks and the stop conditions.
 
@@ -10,7 +10,7 @@ Changes on the host:
 
 | What | From | To |
 |---|---|---|
-| Grafana image | `grafana/grafana:12.0.0` | `grafana/grafana:13.3.0` |
+| Grafana image | `grafana/grafana:12.0.0` | `grafana/grafana:13.3.4` |
 | Grafana `mem_limit` | `256m` | `512m` |
 | Grafana data (`monitoring_grafana-data`, SQLite) | Grafana 12 schema | migrated forward on the first start; dashboards and folders move into Grafana 13 unified storage |
 | `/var/backups/monitoring/` | - | one new archive `grafana-12.0.0-<date>.tar.gz` |
@@ -21,7 +21,7 @@ Does not change: the Prometheus data, the provisioned datasource and dashboard f
 
 The Grafana rows hold if the host's current checkout is `3635bc2`, the commit just before the Grafana bump (`008905a`). The Verdaccio 7 upgrade (`2b48300`) landed after the bump, so every host coming from before the bump that has `/opt/npm-cache` gets the npm-cache change in the same `update.sh` run: the old Verdaccio 6 storage is moved aside (not deleted) and the cache starts empty. Read the README section ["npm cache upgrade and rollback"](../README.md#npm-cache-upgrade-and-rollback) before the window; expect `npm-cache` in the `would update:` list of step 3.11 on such a host. A host on an older checkout than `3635bc2` gets every other difference too. The dry run in step 3.11 lists everything; read that list, do not assume.
 
-Done means: `/api/health` says `13.3.0` with `database: ok`, the container is not OOM-killed, the Prometheus datasource is healthy, the provisioned dashboard and every hand-made dashboard and folder from before are present, `health -q` has no FAIL.
+Done means: `/api/health` says `13.3.4` with `database: ok`, the container is not OOM-killed, the Prometheus datasource is healthy, the provisioned dashboard and every hand-made dashboard and folder from before are present, `health -q` has no FAIL.
 
 ## 2. Risks and blast radius
 
@@ -80,7 +80,7 @@ Expect `{"version":"12.0.0","database":"ok"}`.
 
 ### 3.3 Disk: archive and image
 
-The archive is written to `/var/backups/monitoring` (same filesystem as `/var`), compressed, via a temp file in that directory, so one archive is the peak. The 13.3.0 image is pulled on top, into Docker's storage.
+The archive is written to `/var/backups/monitoring` (same filesystem as `/var`), compressed, via a temp file in that directory, so one archive is the peak. The 13.3.4 image is pulled on top, into Docker's storage.
 
 ```bash
 sudo docker system df -v | grep -E 'VOLUME NAME|monitoring_grafana-data'
@@ -242,12 +242,12 @@ sudo grep -E 'image: grafana/grafana' /root/server-init-config/runner/stacks/mon
 sudo diff /opt/monitoring/docker-compose.yml /root/server-init-config/runner/stacks/monitoring/docker-compose.yml
 ```
 
-Expect `image: grafana/grafana:13.3.0` from the first. The diff (exit 1) should show only the Grafana image line and the `mem_limit` line with the comment above it. `update.sh` overwrites the installed compose file, so any other local edit on the host shows up here and would be lost: decide about it now.
+Expect `image: grafana/grafana:13.3.4` from the first. The diff (exit 1) should show only the Grafana image line and the `mem_limit` line with the comment above it. `update.sh` overwrites the installed compose file, so any other local edit on the host shows up here and would be lost: decide about it now.
 
 Pull the new image, and the pinned helper image that the backup (and the restore) runs in, shortly before the window. This makes a registry problem less likely after the archive was taken, not impossible: `update.sh` still runs `docker compose pull -q`, which contacts the registry again, and a failure there aborts the run through the ERR trap (section 5). Pull close to the window and away from the timers of 3.12, because the cleanup removes unused images:
 
 ```bash
-sudo docker pull grafana/grafana:13.3.0
+sudo docker pull grafana/grafana:13.3.4
 ```
 
 ```bash
@@ -263,7 +263,7 @@ sudo bash -c 'cd /root/server-init-config && runner/update.sh --dry-run'; echo "
 Not entirely passive: it takes the update lock, runs the Compose version check and `bash -n` on the scripts, and the Prometheus config check runs `promtool` in a container from the Prometheus image (pulled if that tag is not on the host). The Grafana backup runs in its own dry-run mode, which starts no container and pulls nothing. Expect, among other `[dry-run]` lines:
 
 ```text
-[HH:MM:SS] [dry-run] would back up monitoring_grafana-data, if it holds a database (12.0.0 -> 13.3.0) to /var/backups/monitoring/grafana-12.0.0-<date>.tar.gz
+[HH:MM:SS] [dry-run] would back up monitoring_grafana-data, if it holds a database (12.0.0 -> 13.3.4) to /var/backups/monitoring/grafana-12.0.0-<date>.tar.gz
 [HH:MM:SS] [dry-run] would update /opt/monitoring/docker-compose.yml
 [HH:MM:SS] would update:
   - monitoring/docker-compose.yml
@@ -323,7 +323,7 @@ What the backup step prints (timestamps omitted):
 
 ```text
 grafana backup: stopping Grafana for a consistent copy
-grafana backup: monitoring_grafana-data (12.0.0 -> 13.3.0)
+grafana backup: monitoring_grafana-data (12.0.0 -> 13.3.4)
 grafana backup: wrote /var/backups/monitoring/grafana-12.0.0-<YYYYMMDD-HHMMSS>.tar.gz (<size>)
 NOTE: this Grafana uses its built-in default encryption key, ...      <- only when .env has no GF_SECURITY_SECRET_KEY
 ```
@@ -361,7 +361,7 @@ Start right after `update.sh` returns. The first command waits up to 5 minutes (
 for i in $(seq 1 60); do curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:3000/api/health && break; sleep 5; done; curl -fsS http://127.0.0.1:3000/api/health | jq -c '{version, database}'
 ```
 
-Expect `{"version":"13.3.0","database":"ok"}`. If the loop times out, go to the log check below and to section 7.
+Expect `{"version":"13.3.4","database":"ok"}`. If the loop times out, go to the log check below and to section 7.
 
 ```bash
 sudo docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' monitoring-grafana-1
@@ -373,7 +373,7 @@ Expect `false 0`. Run it again after 5 to 10 minutes; `true` or a growing count 
 sudo docker inspect -f '{{.Config.Image}} {{.HostConfig.Memory}}' monitoring-grafana-1
 ```
 
-Expect `grafana/grafana:13.3.0 536870912`.
+Expect `grafana/grafana:13.3.4 536870912`.
 
 Prometheus datasource, through Grafana, with the helper from 3.1:
 
@@ -465,7 +465,7 @@ Roll back (restore the archive) when, after the migration had its time:
 - dashboards or folders from the baseline are missing or broken and cannot be fixed by hand quickly;
 - the data source credentials or logins no longer work.
 
-Fix forward instead when Grafana is healthy on 13.3.0 and the data is complete: UI differences, a single panel to repair, a transient `database is locked` that goes away after one restart, or only the `WARN` because the migration was still running. Set a time limit before the window (for example 30 minutes after the start of the migration), and decide by the criteria, not by the clock alone. Every minute on 13 adds edits that a rollback throws away.
+Fix forward instead when Grafana is healthy on 13.3.4 and the data is complete: UI differences, a single panel to repair, a transient `database is locked` that goes away after one restart, or only the `WARN` because the migration was still running. Set a time limit before the window (for example 30 minutes after the start of the migration), and decide by the criteria, not by the clock alone. Every minute on 13 adds edits that a rollback throws away.
 
 **Step 0, before anything is stopped.** Pull the images the restore needs. The cleanup may have removed them after the upgrade (section 2), and a pull problem is better found while Grafana still runs. Pull the Grafana image by the `OLD_DIGEST` from 3.2 (paste the whole `grafana/grafana@sha256:...` line):
 
@@ -554,7 +554,7 @@ A rollback makes no new archive. The 12.0.0 archive stays in `/var/backups/monit
 
 ## 8. Known issues and troubleshooting
 
-- **SQLite `database is locked` during the unified-storage migration.** Secondary summaries of the Grafana 13 upgrade mention that the migration can be tuned with `[unified_storage]` settings `migration_cache_size_kb` and `migration_parquet_buffer`. The official upgrade guide could not be read while writing this, so none of that is verified: confirm the names, meaning and sensible values in the upgrade guide and the Grafana configuration reference before using them. If they are right, they can be set as environment variables in `/opt/monitoring/.env`, using Grafana's `GF_<SECTION>_<KEY>` rule; `update.sh` does not rewrite that file (it only sets `MON_UID` and `MON_GID`). A migration that died half way leaves unknown state: restore the archive (section 7, steps 2 to 4), set the keys, then start the new image with `sudo bash -c 'cd /opt/monitoring && docker compose up -d grafana'` (the compose file still has 13.3.0).
+- **SQLite `database is locked` during the unified-storage migration.** Secondary summaries of the Grafana 13 upgrade mention that the migration can be tuned with `[unified_storage]` settings `migration_cache_size_kb` and `migration_parquet_buffer`. The official upgrade guide could not be read while writing this, so none of that is verified: confirm the names, meaning and sensible values in the upgrade guide and the Grafana configuration reference before using them. If they are right, they can be set as environment variables in `/opt/monitoring/.env`, using Grafana's `GF_<SECTION>_<KEY>` rule; `update.sh` does not rewrite that file (it only sets `MON_UID` and `MON_GID`). A migration that died half way leaves unknown state: restore the archive (section 7, steps 2 to 4), set the keys, then start the new image with `sudo bash -c 'cd /opt/monitoring && docker compose up -d grafana'` (the compose file still has 13.3.4).
 - **OOM-kill at 512m** (`OOMKilled` is `true`, or `RestartCount` grows, or the container restart-loops). Restore the archive (steps 2 to 4 of section 7; the README says the same), raise the limit, start the new image again. Temporary change of the Grafana `mem_limit` only (`1g` is an example, take what the host can spare next to the jobs; the sed range starts at the `grafana:` service, the last one in the file, so no other limit changes):
 
   ```bash
