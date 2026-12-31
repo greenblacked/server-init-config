@@ -208,7 +208,7 @@ rm -f "$T/dockerdown" "$T/needreboot" "$T/ustate/reboot-pending"
 # first "docker ps" is the list before the upgrade; web is slow to come back, db never does
 stub docker '[[ "$1" == ps ]] || exit 0; n=$(cat "'"$T"'/docker-ps" 2>/dev/null || echo 0); echo $((n + 1)) > "'"$T"'/docker-ps"; [[ $n -eq 0 && ! -f "'"$T"'/alldb" ]] && echo db; [[ $n -ne 1 ]] && echo web; exit 0'
 reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
-check "a container that stays down after the Docker upgrade is named, exit 0" '[[ $rc -eq 0 ]] && grep -q "not running now: db$" <<<"$out" && calls server-notify | grep -q "not running since the Docker upgrade: db (start"'
+check "a container that stays down after the Docker upgrade is named, exit 0" '[[ $rc -eq 0 ]] && grep -q "not running now: db$" <<<"$out" && calls server-notify | grep -q "not running since the Docker upgrade: db (start them"'
 check "a container is down: server-cleanup does not run, it could prune it" '! calls server-cleanup | grep -q . && grep -q "cleanup skipped" <<<"$out"'
 rm -f "$T/docker-ps"; touch "$T/samever"; reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
 check "no new Docker version: containers are not compared, cleanup runs" '[[ $rc -eq 0 ]] && ! grep -q "not running" <<<"$out" && calls server-cleanup | grep -q "quiet=1"'
@@ -861,8 +861,7 @@ check "real run: old rotated logs deleted, new and current kept" '[[ ! -e /var/l
 check "real run: old core dump and crash file deleted, new core kept" '[[ ! -e /var/lib/systemd/coredump/core.old && ! -e /var/crash/old && -e /var/lib/systemd/coredump/core.new ]]'
 check "real run: /home /root /srv /opt and docker volume markers survive" 'for d in /home /root /srv /opt /var/lib/docker/volumes/v1/_data; do [[ -e $d/marker.gz && -e $d/marker.1 ]] || exit 1; done'
 check "real run: journal vacuum with defaults" 'calls journalctl | grep -q -- "--vacuum-time=1month --vacuum-size=500M"'
-check "real run: docker only container/image/builder prune, dangling only, until=168h" '[[ "$(calls docker)" == "container prune -f --filter until=168h
-image prune -f
+check "real run: docker only image/builder prune, dangling only; stopped containers are kept" '[[ "$(calls docker)" == "image prune -f
 builder prune -f --filter until=168h" ]]'
 check "real run: never volume, never -a, never system prune" '! calls docker | grep -qE "volume|system|-a"'
 check "real run: dnf clean packages; no autoremove by default" 'calls dnf | grep -q "^clean packages$" && ! calls dnf | grep -q autoremove'
@@ -873,7 +872,10 @@ bash "$CL" >/dev/null 2>&1; check "rerun: installonly_limit not duplicated" '[[ 
 reset_calls
 CLEAN_AUTOREMOVE=1 CLEAN_DOCKER_UNUSED_IMAGES=1 bash -c ". /dev/null; printf 'CLEAN_AUTOREMOVE=1\nCLEAN_DOCKER_UNUSED_IMAGES=1\nCLEAN_JOURNAL_TIME=2weeks\nCLEAN_JOURNAL_SIZE=200M\n' > /etc/server-init.conf; bash $CL" >/dev/null 2>&1
 check "settings from conf: autoremove, unused images (720h), journal 2weeks/200M" 'calls dnf | grep -q "^-y autoremove$" && calls docker | grep -q "^image prune -a -f --filter until=720h$" && calls journalctl | grep -q -- "--vacuum-time=2weeks --vacuum-size=200M"'
+check "CLEAN_DOCKER_STOPPED not set: stopped containers kept there too" '! calls docker | grep -q "^container prune"'
 check "even then: no volume prune" '! calls docker | grep -q volume'
+printf 'CLEAN_DOCKER_STOPPED=1\n' > /etc/server-init.conf; reset_calls; bash "$CL" >/dev/null 2>&1
+check "CLEAN_DOCKER_STOPPED=1: stopped containers older than 7d pruned" 'calls docker | grep -q "^container prune -f --filter until=168h$"'
 printf 'CLEAN_JOURNAL_TIME=evil;rm\nCLEAN_JOURNAL_SIZE=big\n' > /etc/server-init.conf; reset_calls
 bash "$CL" >/dev/null 2>&1
 check "bad journal settings fall back to defaults" 'calls journalctl | grep -q -- "--vacuum-time=1month --vacuum-size=500M"'
