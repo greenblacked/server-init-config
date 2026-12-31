@@ -242,7 +242,7 @@ sudo grep -E 'image: grafana/grafana' /root/server-init-config/runner/stacks/mon
 sudo diff /opt/monitoring/docker-compose.yml /root/server-init-config/runner/stacks/monitoring/docker-compose.yml
 ```
 
-Expect `image: grafana/grafana:13.3.4` from the first. The diff (exit 1) should show only the Grafana image line and the `mem_limit` line with the comment above it. `update.sh` overwrites the installed compose file, so any other local edit on the host shows up here and would be lost: decide about it now.
+Expect `image: grafana/grafana:13.3.4` from the first. The diff (exit 1) should show only the three image lines (Prometheus, node-exporter, Grafana) and Grafana's `mem_limit` line with the comment above it. `update.sh` overwrites the installed compose file, so any other local edit on the host shows up here and would be lost: decide about it now.
 
 Pull the new image, and the pinned helper image that the backup (and the restore) runs in, shortly before the window. This makes a registry problem less likely after the archive was taken, not impossible: `update.sh` still runs `docker compose pull -q`, which contacts the registry again, and a failure there aborts the run through the ERR trap (section 5). Pull close to the window and away from the timers of 3.12, because the cleanup removes unused images:
 
@@ -269,7 +269,7 @@ Not entirely passive: it takes the update lock, runs the Compose version check a
   - monitoring/docker-compose.yml
 ```
 
-The `would update:` list must contain `monitoring/docker-compose.yml` and nothing you cannot explain. On a host that has `/opt/npm-cache` and comes from before the bump, expect `npm-cache` as well: Verdaccio 7 landed after the Grafana bump and moves the old npm storage aside in the same run (section 1; README, "npm cache upgrade and rollback"). If the backup line says `no backup needed`, the installed compose is already on Grafana 13 or the repo copy is not the intended one: stop. Also stop on `WARN: the Grafana backup check failed (dry run only, nothing changed)`: the backup could not even be checked, and the real run is likely to stop at the backup. `ERROR:` anywhere: stop and fix. Expect `exit=0`.
+The `would update:` list must contain `monitoring/docker-compose.yml` and nothing you cannot explain. Hosts with the logging stack or the registry cache also list those: their images moved to Loki `3.7.11`, Alloy `v1.23.0` and `registry:3.1.5`. On a host that has `/opt/npm-cache` and comes from before the bump, expect `npm-cache` as well: Verdaccio 7 landed after the Grafana bump and moves the old npm storage aside in the same run (section 1; README, "npm cache upgrade and rollback"). If the backup line says `no backup needed`, the installed compose is already on Grafana 13 or the repo copy is not the intended one: stop. Also stop on `WARN: the Grafana backup check failed (dry run only, nothing changed)`: the backup could not even be checked, and the real run is likely to stop at the backup. `ERROR:` anywhere: stop and fix. Expect `exit=0`.
 
 ### 3.12 Timers that touch Docker
 
@@ -593,4 +593,4 @@ Repo files read for this runbook (commands were checked against them):
 Grafana documentation:
 
 - https://grafana.com/docs/grafana/latest/upgrade-guide/upgrade-v13.0/ - the 13.0 upgrade notes. Not read in full while writing this (grafana.com was unreachable from the authoring environment): the statement that the notes recommend the latest 12.x minor as a stop comes from the repo README, the 512 MB minimum from a comment in the compose file, and the `[unified_storage]` setting names (`migration_cache_size_kb`, `migration_parquet_buffer`) from secondary summaries. None of the three was confirmed against the official page, nor was that `12.4.13` is the latest 12.x release (section 4). Verify them before the window.
-- Grafana's `GF_<SECTION>_<KEY>` environment variable rule and the HTTP API paths used (`/api/health`, `/api/search`, `/api/datasources/...`, `/api/dashboards/uid/...`): general Grafana behavior; the paths listed above are exercised by the repo's CI against Grafana 13.3.0, the others are not. None was re-read from the official pages here. That `/api/search?type=dash-folder` also returns nested folders is likewise from API behaviour, not from the documentation.
+- Grafana's `GF_<SECTION>_<KEY>` environment variable rule and the HTTP API paths used (`/api/health`, `/api/search`, `/api/datasources/...`, `/api/dashboards/uid/...`): general Grafana behavior; the paths listed above are exercised by the repo's CI against Grafana 13.3.4, the others are not. None was re-read from the official pages here. That `/api/search?type=dash-folder` also returns nested folders is likewise from API behaviour, not from the documentation.
