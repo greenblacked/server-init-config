@@ -129,8 +129,9 @@ if (( BOOT )); then boot_report || true; exit 0; fi
 # Docker supports that for patch releases only: after a bigger jump containers can stop. DOCKER_GONE names those that did not come back.
 # Not on a runner host: runner-engine-update upgrades Docker there, after draining CI.
 DOCKER_GONE=""
+docker_running() { timeout 20 docker ps --filter status=running --format '{{.Names}}' 2>/dev/null | sort; }
 docker_upgrade() {
-  local p have=() up=0 before="" i
+  local p have=() up=0 before="" vers i
   [[ ${DOCKER_UPDATE:-1} == 1 ]] || { log "Docker packages skipped (DOCKER_UPDATE=${DOCKER_UPDATE:-} in $CONF)"; return 0; }
   for p in runner-engine-update.timer h2ci-server-update.service h2ci-daily-maintenance.service; do
     [[ ! -f $UNITDIR/$p ]] || { log "runner host: Docker packages are left to runner-engine-update"; return 0; }
@@ -139,14 +140,16 @@ docker_upgrade() {
     if rpm -q "$p" >/dev/null 2>&1; then have+=("$p"); fi
   done
   (( ${#have[@]} )) || return 0
-  if systemctl is-active --quiet docker; then up=1; before=$(timeout 20 docker ps --format '{{.Names}}' 2>/dev/null | sort); fi
+  if systemctl is-active --quiet docker; then up=1; before=$(docker_running); fi
+  vers=$(rpm -q "${have[@]}")
   dnf -y upgrade "${have[@]}" || { log "Docker packages: dnf upgrade failed"; return 1; }
+  [[ $(rpm -q "${have[@]}") != "$vers" ]] || return 0   # nothing upgraded, Docker was not restarted
   # only when Docker ran before: a stopped Docker is the owner's choice
   if (( up )) && ! timeout 60 docker info >/dev/null 2>&1; then log "Docker does not answer after the upgrade"; return 1; fi
   [[ -n $before ]] || return 0
   # containers with a restart policy need a moment to start again
   for i in 1 2 3 4 5 6; do
-    DOCKER_GONE=$(comm -23 <(echo "$before") <(timeout 20 docker ps --format '{{.Names}}' 2>/dev/null | sort) | paste -sd' ' -)
+    DOCKER_GONE=$(comm -23 <(echo "$before") <(docker_running) | paste -sd' ' -)
     [[ -n $DOCKER_GONE ]] || return 0
     (( i == 6 )) || sleep "${SERVER_UPDATE_DOCKER_WAIT:-5}"
   done
@@ -178,8 +181,10 @@ fi
 # a failure here must not hold back the reboot into a new kernel: go on, report it, exit 1 at the end
 DOCKER_RC=0 NOTE=""
 if (( SECURITY )) && ! docker_upgrade; then DOCKER_RC=1; NOTE="; Docker upgrade FAILED, see: journalctl -t server-update"; fi
-[[ -z $DOCKER_GONE ]] || NOTE="; containers not running since the Docker upgrade: $DOCKER_GONE"
-if [[ -x $SBIN/server-cleanup ]]; then SERVER_CLEANUP_QUIET=1 "$SBIN/server-cleanup" || log "warn: server-cleanup exit $?"; fi
+[[ -z $DOCKER_GONE ]] || NOTE="; containers not running since the Docker upgrade: $DOCKER_GONE (start them before the next cleanup, it removes stopped containers)"
+# server-cleanup prunes stopped containers by creation date: right after a failed Docker upgrade that could delete one it just stopped
+if (( DOCKER_RC )) || [[ -n $DOCKER_GONE ]]; then log "cleanup skipped: Docker or some containers did not come back"
+elif [[ -x $SBIN/server-cleanup ]]; then SERVER_CLEANUP_QUIET=1 "$SBIN/server-cleanup" || log "warn: server-cleanup exit $?"; fi
 reboot_check
 if (( DOCKER_RC )); then write_state 0 failed; else write_state 0 ok; fi
 log "done: reboot needed: $( (( NEED )) && echo yes || echo no ), kernel running $RUN_K newest ${NEW_K:-$RUN_K}"
