@@ -203,7 +203,14 @@ for u in runner-engine-update.timer h2ci-server-update.service; do
 done
 touch "$T/dockerdown" "$T/needreboot"; reset_calls; bash "$UPD" --security --reboot >/dev/null 2>&1; rc=$?
 check "Docker silent after the upgrade: exit 1, reported, the reboot still happens" '[[ $rc -eq 1 ]] && calls server-notify | grep -q "rebooting now.*Docker upgrade FAILED" && calls systemctl | grep -q "^reboot" && grep -q "uresult=failed" "$T/ustate/state"'
-rm -f "$T/dockerdown" "$T/needreboot" "$T/ustate/reboot-pending" "$T/bin/docker"
+rm -f "$T/dockerdown" "$T/needreboot" "$T/ustate/reboot-pending"
+# first "docker ps" is the list before the upgrade; web is slow to come back, db never does
+stub docker '[[ "$1" == ps ]] || exit 0; n=$(cat "'"$T"'/docker-ps" 2>/dev/null || echo 0); echo $((n + 1)) > "'"$T"'/docker-ps"; [[ $n -eq 0 && ! -f "'"$T"'/alldb" ]] && echo db; [[ $n -ne 1 ]] && echo web; exit 0'
+reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
+check "a container that stays down after the Docker upgrade is named, exit 0" '[[ $rc -eq 0 ]] && grep -q "not running now: db$" <<<"$out" && calls server-notify | grep -q "not running since the Docker upgrade: db\$"'
+rm -f "$T/docker-ps"; touch "$T/alldb"; reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
+check "a container that is only slow to come back is not reported" '[[ $rc -eq 0 ]] && ! grep -q "not running" <<<"$out" && ! calls server-notify | grep -q "not running since"'
+rm -f "$T/docker-ps" "$T/alldb" "$T/bin/docker"
 stub rpm 'if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
 touch "$T/needreboot"; reset_calls
 out=$(bash "$UPD" 2>&1)
