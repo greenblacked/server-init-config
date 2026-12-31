@@ -7679,7 +7679,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -11610,7 +11610,7 @@ source "$(dirname "$0")/../../common/lib.sh"
 
 DOMAIN="${DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
-CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.10.0}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.9}"
 DIR=/opt/monitoring
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || -z "$DOMAIN" || -z "$ACME_EMAIL" ]]; then
@@ -13195,7 +13195,7 @@ source "$(dirname "$0")/../../common/lib.sh"
 
 DOMAIN="${DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
-CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.10.0}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.9}"
 DIR=/opt/monitoring
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || -z "$DOMAIN" || -z "$ACME_EMAIL" ]]; then
@@ -19431,7 +19431,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
@@ -22602,7 +22602,7 @@ source "$(dirname "$0")/../../common/lib.sh"
 
 DOMAIN="${DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
-CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.10.0}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.9}"
 DIR=/opt/monitoring
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || -z "$DOMAIN" || -z "$ACME_EMAIL" ]]; then
@@ -28838,7 +28838,7 @@ services:
       - /:/host:ro,rslave
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.4
     user: "${MON_UID:?run runner/install/users.sh first}:${MON_GID:?run runner/install/users.sh first}"
     restart: unless-stopped
     network_mode: host
