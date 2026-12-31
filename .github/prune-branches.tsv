@@ -1,0 +1,34 @@
+# Reviewed list of stale branches for .github/workflows/prune-branches.yml.
+# Reviewed on 2026-12-31: 30 branches whose every commit is already in main (git cherry shows no unmatched patch), none with an open pull request.
+# Columns, tab-separated: branch name, expected head SHA (40 hex characters).
+# Each row is deleted only while the branch still points at that SHA.
+backup/main-before-author-rewrite	113ff547c20bd596846e7d60a48f68a87c6bc130
+chore/alpine-pin-rest	0a61e33dd23f5f6e61a3f7d2398cb6225d521bed
+chore/caddy-2.11.9	f60a85265318d8ddc814955940fef18abbba0d36
+chore/dependency-bumps	ab7cd268ac8be558e30c2514140bca1315096e77
+chore/grafana-verdaccio	be62053b6f65be2de3f05932f085e56d30271350
+chore/runner-image-bumps	aa307c841024ae71117e4ee403adc6127a638893
+ci/github-actions	a984f89f59bf60587f00ba81a64147c4fc817b63
+ci/retry-image-build	113ff547c20bd596846e7d60a48f68a87c6bc130
+ci/strip-pr-attribution	8eb1873a0977b54c72107b6b94af739aaea34628
+ci/unit-tests	00b2a1ab5932f5166e1c1e90b3a9895f01dc799b
+ci/vm-tests	a811cf06020a1e7dda06b836eb18301af7bddcf9
+dependabot/docker_compose/server/ai/compose-images-ffabfff74d	eaabbfe950668373dc30b0897661a8b411ac2f23
+docs/grafana13-runbook	22ab35965a80b0dc06667e114158b74df9636aa1
+fb-/wizardly-lamport-dts2gk	070935530cdd0196d73dc3a153b4dd276137b8fe
+feature/local-ai-stack	5e16f1a9218bc383dd4492bbf9250bb6d412b8f7
+feature/runner-auto-reboot	002d94839c680f4cd7993a312698560fce74b0c5
+feature/server-auto-reboot	da147f6684c261fdf4ac2af98de99ebcbbae9a92
+fix/brief-test-flake	f0e2e6577dc2bf0b77a146ee781dc35215f36624
+fix/cleanup-keep-stopped-containers	d9350df6eadc8115fc3e29bdb0cd66b45a3dce2a
+fix/cloud-init-ssh-fixture	5c7e9f203b6d41629c481fa2b331c183b93d81ed
+fix/el10-dnf-metadata-retry	ee08e6b3e28fc107a271aee4f196cd85ba16c626
+fix/fedora-dnf-metadata-retry	b6c151300eb78d6be1083cee0c5684120b110daa
+fix/grafana-13.3.4	91893d8fa7cd17b4a5dfc9ad01cc8cc6dd853077
+fix/health-reboot-required-pkgs	8657ba4cc96956e5ab5bcc91e0f243cfdbeafbad
+fix/prometheus-self-scrape-race	873fa9abe9bf41cd8354b2f230e22a8cf2067b9c
+fix/review-findings	104c531e49f7f6bb36fa5f0665b47b7df273437e
+fix/review-round3	b329e51a52d1b756bed4304523cd037987a901f0
+fix/runner-maintenance-hardening	fd82a1573359fb8fe8f6218f09773b8da78803ff
+fix/server-update-docker	ac35177803de9fe1f98ce9e56437835cee912eb9
+fix/upgrade-review-findings	f7bb9a850f391fa14325f18b40ccdc83ce184ce9

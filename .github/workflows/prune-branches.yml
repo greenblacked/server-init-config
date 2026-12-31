@@ -1,0 +1,192 @@
+name: prune-branches
+
+# Deletes the stale branches listed in .github/prune-branches.tsv, which a person reviewed
+# and approved. Branch deletion is centralised here so it only ever happens from a reviewed
+# list. It is bounded: it runs only on a manual dispatch on main, so the list that runs
+# is always the reviewed one on main; it deletes only the listed refs, and only while each
+# still points at its recorded SHA; it never touches main, dev, stage, the default branch,
+# a protected branch or an open pull request's head; and it pushes no commit, only ref
+# deletions, each leased to its recorded SHA so a branch that moved is never deleted. The
+# checkout keeps no credentials. Start with dry_run (the default) and read the summary first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List what would be deleted without deleting anything
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: prune-branches
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # contents: write only to delete the listed refs; pull-requests: read only to skip
+      # branches that have an open pull request.
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -Eeuo pipefail
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "this workflow runs only on refs/heads/main, not $REF" >&2
+            exit 1
+          fi
+
+      - name: Check out the reviewed list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/prune-branches.tsv
+          sparse-checkout-cone-mode: false
+
+      - name: Delete the reviewed branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -Eeuo pipefail
+
+          list=.github/prune-branches.tsv
+          sha_re='^[0-9a-f]{40}$'
+          branch_re='^[A-Za-z0-9_./-]+$'
+
+          # Validate the whole file before anything is deleted.
+          bad=0
+          rows=()
+          lineno=0
+          while IFS=$'\t' read -r branch sha extra || [ -n "${branch:-}" ]; do
+            lineno=$((lineno + 1))
+            case "${branch:-}" in '' | '#'*) continue ;; esac
+            if [[ ! "$branch" =~ $branch_re || "$branch" == *..* ]]; then
+              echo "line $lineno: bad branch name" >&2
+              bad=1
+            elif [[ ! "${sha:-}" =~ $sha_re ]]; then
+              echo "line $lineno: bad SHA for a branch" >&2
+              bad=1
+            elif [ -n "${extra:-}" ]; then
+              echo "line $lineno: more than two columns" >&2
+              bad=1
+            else
+              rows+=("$branch"$'\t'"$sha")
+            fi
+          done < "$list"
+          if [ "$bad" -ne 0 ]; then
+            echo "the list is invalid; nothing was deleted" >&2
+            exit 1
+          fi
+
+          case "$DRY_RUN" in
+            true | false) ;;
+            *) echo "dry_run must be true or false, got '$DRY_RUN'; nothing was deleted" >&2; exit 1 ;;
+          esac
+
+          default_branch=$(gh api "repos/$REPO" --jq .default_branch)
+          if [ -z "$default_branch" ]; then
+            echo "could not read the default branch; nothing was deleted" >&2
+            exit 1
+          fi
+          if ! heads=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.ref'); then
+            echo "could not list open pull requests; nothing was deleted" >&2
+            exit 1
+          fi
+          declare -A open_heads=()
+          while IFS= read -r ref; do
+            [ -n "$ref" ] && open_heads["$ref"]=1
+          done <<< "$heads"
+
+          # The token goes to git through the environment, never argv, and is masked.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+
+          deleted=0 would=0 gone=0 skipped=0 failed=0
+          table=""
+          note() { table+="| \`$1\` | $2 | $3 |"$'\n'; }
+
+          for row in "${rows[@]}"; do
+            branch=${row%%$'\t'*}
+            want=${row#*$'\t'}
+
+            case "$branch" in
+              main | dev | stage)
+                skipped=$((skipped + 1)); note "$branch" skipped "protected name"; continue ;;
+            esac
+            if [ "$branch" = "$default_branch" ]; then
+              skipped=$((skipped + 1)); note "$branch" skipped "default branch"; continue
+            fi
+            if [ -n "${open_heads[$branch]:-}" ]; then
+              skipped=$((skipped + 1)); note "$branch" skipped "open pull request"; continue
+            fi
+
+            if ! out=$(gh api "repos/$REPO/git/ref/heads/$branch" 2> "$RUNNER_TEMP/ref.err"); then
+              if grep -q 'HTTP 404' "$RUNNER_TEMP/ref.err"; then
+                gone=$((gone + 1)); note "$branch" gone "already deleted"
+              else
+                failed=$((failed + 1)); note "$branch" failed "could not read the ref"
+              fi
+              continue
+            fi
+            # A prefix match returns an array; only an exact object counts.
+            if ! got=$(jq -r 'if type == "object" and .ref == $r then .object.sha else empty end' \
+              --arg r "refs/heads/$branch" <<< "$out"); then
+              failed=$((failed + 1)); note "$branch" failed "unreadable ref response"
+              continue
+            fi
+            if [ -z "$got" ]; then
+              gone=$((gone + 1)); note "$branch" gone "no exact ref"
+              continue
+            fi
+            if [ "$got" != "$want" ]; then
+              skipped=$((skipped + 1)); note "$branch" skipped "moved (now ${got:0:12})"
+              continue
+            fi
+
+            protected=$(gh api "repos/$REPO/branches/$branch" --jq .protected 2>/dev/null || echo unknown)
+            if [ "$protected" != "false" ]; then
+              skipped=$((skipped + 1)); note "$branch" skipped "protected or unreadable ($protected)"
+              continue
+            fi
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "would delete $branch at ${want:0:12}"
+              would=$((would + 1)); note "$branch" would-delete "${want:0:12}"
+            elif [ "$DRY_RUN" = "false" ] && git push --quiet "https://github.com/$REPO.git" \
+              "--force-with-lease=refs/heads/$branch:$want" ":refs/heads/$branch"; then
+              echo "deleted $branch at ${want:0:12}"
+              deleted=$((deleted + 1)); note "$branch" deleted "${want:0:12}"
+            else
+              failed=$((failed + 1)); note "$branch" failed "push rejected (moved, protected or denied)"
+            fi
+          done
+
+          {
+            echo "## prune-branches (dry run: $DRY_RUN)"
+            echo
+            echo "| Result | Count |"
+            echo "| --- | --- |"
+            echo "| deleted | $deleted |"
+            echo "| would delete | $would |"
+            echo "| gone | $gone |"
+            echo "| skipped | $skipped |"
+            echo "| failed | $failed |"
+            echo
+            echo "| Branch | Result | Detail |"
+            echo "| --- | --- | --- |"
+            printf '%s' "$table"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$failed" -eq 0 ]
