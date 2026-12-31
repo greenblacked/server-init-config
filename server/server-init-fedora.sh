@@ -443,8 +443,8 @@ Safe cleanup, each part skipped when its tool is missing:
   journald     journalctl --vacuum-time/--vacuum-size (CLEAN_JOURNAL_TIME, CLEAN_JOURNAL_SIZE)
   packages     dnf clean packages (installonly_limit=3 if unset), apt-get clean or zypper clean;
                dnf/apt-get autoremove only with CLEAN_AUTOREMOVE=1
-  docker       dangling images, build cache and stopped containers older than 7d; never volumes;
-               CLEAN_DOCKER_UNUSED_IMAGES=1 also prunes unused images older than 30d
+  docker       dangling images, build cache older than 7d; never volumes; CLEAN_DOCKER_STOPPED=1 adds
+               stopped containers, CLEAN_DOCKER_UNUSED_IMAGES=1 unused images (30d)
   temp         systemd-tmpfiles --clean for /tmp and /var/tmp (the system's own age rules)
   logs         /var/log/*.gz and *.[0-9] older than 30d
   core dumps   /var/lib/systemd/coredump older than 7d; crash dirs (/var/crash, /var/spool/abrt) older than 30d
@@ -533,7 +533,7 @@ elif have zypper; then
 else skip packages "dnf, apt-get and zypper not found"; fi
 
 if have docker && systemctl is-active --quiet docker 2>/dev/null; then
-  run docker container prune -f --filter until=168h
+  [[ ${CLEAN_DOCKER_STOPPED:-0} != 1 ]] || run docker container prune -f --filter until=168h
   run docker image prune -f
   run docker builder prune -f --filter until=168h
   if [[ ${CLEAN_DOCKER_UNUSED_IMAGES:-0} == 1 ]]; then run docker image prune -a -f --filter until=720h; fi

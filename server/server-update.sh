@@ -181,8 +181,8 @@ fi
 # a failure here must not hold back the reboot into a new kernel: go on, report it, exit 1 at the end
 DOCKER_RC=0 NOTE=""
 if (( SECURITY )) && ! docker_upgrade; then DOCKER_RC=1; NOTE="; Docker upgrade FAILED, see: journalctl -t server-update"; fi
-[[ -z $DOCKER_GONE ]] || NOTE="; containers not running since the Docker upgrade: $DOCKER_GONE (start them before the next cleanup, it removes stopped containers)"
-# server-cleanup prunes stopped containers by creation date: right after a failed Docker upgrade that could delete one it just stopped
+[[ -z $DOCKER_GONE ]] || NOTE="; containers not running since the Docker upgrade: $DOCKER_GONE (start them: docker start NAME)"
+# with CLEAN_DOCKER_STOPPED=1 server-cleanup prunes stopped containers by creation date: it could delete one the upgrade just stopped
 if (( DOCKER_RC )) || [[ -n $DOCKER_GONE ]]; then log "cleanup skipped: Docker or some containers did not come back"
 elif [[ -x $SBIN/server-cleanup ]]; then SERVER_CLEANUP_QUIET=1 "$SBIN/server-cleanup" || log "warn: server-cleanup exit $?"; fi
 reboot_check
