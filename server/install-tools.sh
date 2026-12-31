@@ -41,6 +41,7 @@ if [[ -f $CONF ]] && ! grep -q '^# Maintenance tools' "$CONF"; then
 # Maintenance tools (server/install-tools.sh): defaults shown; uncomment to change, then rerun install-tools.sh.
 #UPDATE_SCHEDULE="*-*-* 04:30"   # systemd OnCalendar value; "off" keeps dnf-automatic instead of server-update
 #AUTO_REBOOT=1                   # 0: the daily update never reboots by itself (default 1: reboots when needed)
+#DOCKER_UPDATE=1                 # 0: the daily update leaves the Docker packages alone (default 1: upgrades them)
 #LOGIN_SUMMARY=1                 # 0: no health summary when the admin user logs in
 #DISK_CLEAN_THRESHOLD=85         # run server-cleanup when / is this percent full
 #DISK_CLEAN_COOLDOWN_H=6         # but at most once in this many hours
