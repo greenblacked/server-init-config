@@ -2,7 +2,7 @@ name: npm-cache
 
 services:
   verdaccio:
-    image: verdaccio/verdaccio:7.0.2
+    image: verdaccio/verdaccio:7.2.0
     restart: unless-stopped
     network_mode: host
     mem_limit: 1g
