@@ -187,7 +187,8 @@ check "no reboot by default" '! calls systemctl | grep -q reboot'
 check "plain update has no --security" '{ reset_calls; bash "$UPD" >/dev/null 2>&1; ! calls dnf | grep -q -- "--security"; }'
 # Docker's repo has no advisories: --security upgrades the installed Docker packages by name, in a second transaction
 stub docker '[[ ! -f "'"$T"'/dockerdown" ]]'
-stub rpm 'if [[ "$1" == -q && "$2" == docker-buildx-plugin ]]; then exit 1; fi; if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
+# "rpm -q" with all packages: another version on each call (upgraded), unless samever exists
+stub rpm 'if [[ "$1" == -q && "$2" == docker-buildx-plugin ]]; then exit 1; fi; if [[ $# -gt 2 && "$2" == docker-ce ]]; then [[ -f "'"$T"'/samever" ]] || echo x >> "'"$T"'/dkver"; cat "'"$T"'/dkver"; exit 0; fi; if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
 DK="^-y upgrade docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io docker-compose-plugin$"
 reset_calls; out=$(bash "$UPD" --security --scheduled 2>&1); rc=$?
 check "--security also upgrades the installed Docker packages by name" '[[ $rc -eq 0 ]] && calls dnf | grep -q "$DK"'
@@ -207,10 +208,14 @@ rm -f "$T/dockerdown" "$T/needreboot" "$T/ustate/reboot-pending"
 # first "docker ps" is the list before the upgrade; web is slow to come back, db never does
 stub docker '[[ "$1" == ps ]] || exit 0; n=$(cat "'"$T"'/docker-ps" 2>/dev/null || echo 0); echo $((n + 1)) > "'"$T"'/docker-ps"; [[ $n -eq 0 && ! -f "'"$T"'/alldb" ]] && echo db; [[ $n -ne 1 ]] && echo web; exit 0'
 reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
-check "a container that stays down after the Docker upgrade is named, exit 0" '[[ $rc -eq 0 ]] && grep -q "not running now: db$" <<<"$out" && calls server-notify | grep -q "not running since the Docker upgrade: db\$"'
+check "a container that stays down after the Docker upgrade is named, exit 0" '[[ $rc -eq 0 ]] && grep -q "not running now: db$" <<<"$out" && calls server-notify | grep -q "not running since the Docker upgrade: db (start"'
+check "a container is down: server-cleanup does not run, it could prune it" '! calls server-cleanup | grep -q . && grep -q "cleanup skipped" <<<"$out"'
+rm -f "$T/docker-ps"; touch "$T/samever"; reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
+check "no new Docker version: containers are not compared, cleanup runs" '[[ $rc -eq 0 ]] && ! grep -q "not running" <<<"$out" && calls server-cleanup | grep -q "quiet=1"'
+rm -f "$T/samever"
 rm -f "$T/docker-ps"; touch "$T/alldb"; reset_calls; out=$(SERVER_UPDATE_DOCKER_WAIT=0 bash "$UPD" --security 2>&1); rc=$?
 check "a container that is only slow to come back is not reported" '[[ $rc -eq 0 ]] && ! grep -q "not running" <<<"$out" && ! calls server-notify | grep -q "not running since"'
-rm -f "$T/docker-ps" "$T/alldb" "$T/bin/docker"
+rm -f "$T/docker-ps" "$T/alldb" "$T/dkver" "$T/bin/docker"
 stub rpm 'if [[ -f "'"$T"'/newkernel" ]]; then echo 99.0-1.el10.x86_64; else uname -r; fi'
 touch "$T/needreboot"; reset_calls
 out=$(bash "$UPD" 2>&1)
